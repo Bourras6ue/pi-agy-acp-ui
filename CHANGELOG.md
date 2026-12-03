@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.3.0] - 2026-12-03
+
+### Added
+- Non-proxy local Magpie usage reporting (`POST http://127.0.0.1:3425/v1/magpie/usage/requests`), enabled by default and silently skipped when Magpie is not running.
+- Reports only post-turn accounting metadata (`t`, `agent`, `provider`, `model`, `req`, `served`, token counts, `reasoning`, `effort`, `ms`, `ttft_ms`, `first_text_ms`, `status`, `rid`, `session`, and sanitized `err` on failures) — zero prompts, replies, tool payloads, or credentials ever pass through Magpie.
+- Aligns start timestamp (`t`) + duration (`ms`) and Pi `session` ID with Magpie's session ledger matcher to prevent double-counting with Pi local session reading.
+- Added `/agy magpie [status|on|off|url <baseUrl|reset>]` command with Tab completions, plus `AGY_MAGPIE_USAGE`, `AGY_MAGPIE_USAGE_URL`, and `AGY_MAGPIE_API_KEY` environment overrides.
+
 ## [0.2.1] - 2026-12-03
 
 ### Added

@@ -32,10 +32,17 @@ import {
 	type AgyTierInfo,
 } from "./account-usage.js";
 import { buildAgyChildEnv } from "./child-env.js";
+import {
+	buildMagpieUsageEndpoint,
+	DEFAULT_MAGPIE_URL,
+	MagpieUsageReporter,
+	normalizeMagpieBaseUrl,
+	resolveEffectiveMagpieConfig,
+} from "./magpie-usage.js";
 
 const PROVIDER_ID = "agy";
 const API_ID = "agy-acp-ui";
-const EXTENSION_VERSION = "0.2.1";
+const EXTENSION_VERSION = "0.3.0";
 const ACP_PROTOCOL_VERSION = 1;
 const DEFAULT_INIT_TIMEOUT_MS = 30_000;
 const DEFAULT_OP_TIMEOUT_MS = 60_000;
@@ -49,6 +56,8 @@ type Effort = "low" | "medium" | "high" | "xhigh" | "max";
 interface AgyUiConfig {
 	mode: AgyMode;
 	toolActivity: ToolActivityMode;
+	magpieUsage: boolean;
+	magpieUrl: string;
 }
 
 interface PersistedSessionRecord {
@@ -196,9 +205,16 @@ function loadConfig(): AgyUiConfig {
 		return {
 			mode: isAgyMode(raw.mode) ? raw.mode : "yolo",
 			toolActivity: isToolActivityMode(raw.toolActivity) ? raw.toolActivity : "compact",
+			magpieUsage: typeof raw.magpieUsage === "boolean" ? raw.magpieUsage : true,
+			magpieUrl: normalizeMagpieBaseUrl(raw.magpieUrl),
 		};
 	} catch {
-		return { mode: "yolo", toolActivity: "compact" };
+		return {
+			mode: "yolo",
+			toolActivity: "compact",
+			magpieUsage: true,
+			magpieUrl: DEFAULT_MAGPIE_URL,
+		};
 	}
 }
 
@@ -1107,6 +1123,7 @@ export default function agyAcpUiExtension(pi: ExtensionAPI): void {
 	let models: Model<typeof API_ID>[] = [...FALLBACK_MODELS];
 	let activeCtx: ExtensionContext | undefined;
 	const warmBindings = new Map<string, WarmBinding>();
+	const magpieReporter = new MagpieUsageReporter();
 	let idleTimer: ReturnType<typeof setInterval> | undefined;
 	let cachedTier: AgyTierInfo | undefined;
 	let cachedAccount: AgyAccountInfo | undefined;
@@ -1432,6 +1449,35 @@ export default function agyAcpUiExtension(pi: ExtensionAPI): void {
 		void (async () => {
 			let binding: WarmBinding | undefined;
 			let ephemeralCreated = false;
+			const turnEnteredMs = Date.now();
+			let promptStartMs: number | undefined;
+			let firstContentAtMs: number | undefined;
+			let firstTextAtMs: number | undefined;
+			let reportedThoughtTokens = 0;
+			let usageReported = false;
+			const reportTurnOnce = (status: number, errorMessage?: string) => {
+				if (usageReported) return;
+				usageReported = true;
+				magpieReporter.enqueue(
+					{
+						turnStartMs: promptStartMs ?? turnEnteredMs,
+						turnEndMs: Date.now(),
+						firstContentAtMs,
+						firstTextAtMs,
+						modelId: model.id,
+						effort: model.reasoning ? binding?.effort ?? options?.reasoning : undefined,
+						sessionId: persistOnDisk ? piSessionId : undefined,
+						inputTokens: writer.message.usage.input,
+						outputTokens: writer.message.usage.output,
+						cacheReadTokens: writer.message.usage.cacheRead,
+						cacheWriteTokens: writer.message.usage.cacheWrite,
+						reasoningTokens: reportedThoughtTokens,
+						status,
+						errorMessage,
+					},
+					{ enabled: config.magpieUsage, baseUrl: config.magpieUrl },
+				);
+			};
 			try {
 				if (options?.signal?.aborted) throw abortError();
 				writer.start();
@@ -1454,12 +1500,20 @@ export default function agyAcpUiExtension(pi: ExtensionAPI): void {
 						}
 						if (kind === "agent_message_chunk") {
 							const content = update.content as { type?: string; text?: string } | undefined;
-							if (content?.type === "text" && content.text) writer.text(content.text);
+							if (content?.type === "text" && content.text) {
+								const now = Date.now();
+								if (firstContentAtMs === undefined) firstContentAtMs = now;
+								if (firstTextAtMs === undefined) firstTextAtMs = now;
+								writer.text(content.text);
+							}
 							return;
 						}
 						if (kind === "agent_thought_chunk") {
 							const content = update.content as { type?: string; text?: string } | undefined;
-							if (content?.type === "text" && content.text) writer.thinking(content.text);
+							if (content?.type === "text" && content.text) {
+								if (firstContentAtMs === undefined) firstContentAtMs = Date.now();
+								writer.thinking(content.text);
+							}
 							return;
 						}
 						if (kind === "usage_update") {
@@ -1470,6 +1524,9 @@ export default function agyAcpUiExtension(pi: ExtensionAPI): void {
 							}
 							return;
 						}
+						if ((kind === "tool_call" || kind === "plan") && firstContentAtMs === undefined) {
+							firstContentAtMs = Date.now();
+						}
 						const formatted = formatToolUpdate(update, config.toolActivity);
 						if (formatted) writer.thinking(formatted);
 					},
@@ -1477,6 +1534,7 @@ export default function agyAcpUiExtension(pi: ExtensionAPI): void {
 					onElicitationRequest: (params) => handleElicitation(params),
 				});
 
+				promptStartMs = Date.now();
 				const promptResult = await binding.client.prompt(binding.state.sessionId, promptBlocks, options?.signal);
 
 				const u = promptResult?.usage;
@@ -1486,6 +1544,7 @@ export default function agyAcpUiExtension(pi: ExtensionAPI): void {
 					const cacheRead = typeof u.cachedReadTokens === "number" ? u.cachedReadTokens : 0;
 					const cacheWrite = typeof u.cachedWriteTokens === "number" ? u.cachedWriteTokens : 0;
 					const thought = typeof u.thoughtTokens === "number" ? u.thoughtTokens : 0;
+					reportedThoughtTokens = thought;
 					const total = latestContextUsed ?? (typeof u.totalTokens === "number" ? u.totalTokens : input + output + cacheRead + cacheWrite);
 					writer.message.usage = {
 						input,
@@ -1503,6 +1562,9 @@ export default function agyAcpUiExtension(pi: ExtensionAPI): void {
 					throw abortError();
 				}
 
+				// Enqueue Magpie usage report before signalling stream completion so
+				// short-lived callers (`pi -p`) see the pending request during session_shutdown.
+				reportTurnOnce(200);
 				writer.done(stopReason === "max_tokens" || stopReason === "max_turn_requests" ? "length" : "stop");
 
 				// Record synced dialogue (including the assistant message we just completed).
@@ -1527,6 +1589,7 @@ export default function agyAcpUiExtension(pi: ExtensionAPI): void {
 				}
 			} catch (err) {
 				const aborted = options?.signal?.aborted === true || isAbortError(err);
+				reportTurnOnce(aborted ? 499 : 500, err instanceof Error ? err.message : String(err));
 				if (binding && !binding.client.alive) {
 					warmBindings.delete(key);
 				}
@@ -1620,12 +1683,13 @@ export default function agyAcpUiExtension(pi: ExtensionAPI): void {
 		}
 		const bindings = [...warmBindings.values()];
 		warmBindings.clear();
-		await Promise.allSettled(
-			bindings.map(async (b) => {
+		await Promise.allSettled([
+			magpieReporter.flush(1_500),
+			...bindings.map(async (b) => {
 				await b.client.close();
 				if (!b.persistOnDisk) removeAgyCliConversation(b.state.sessionId);
 			}),
-		);
+		]);
 	});
 
 	pi.registerCommand("agy", {
@@ -1640,6 +1704,7 @@ export default function agyAcpUiExtension(pi: ExtensionAPI): void {
 				{ value: "credits", label: "credits", description: "Query remaining G1 AI credits" },
 				{ value: "mode", label: "mode", description: "Set ACP approval mode (yolo|accept-edits|default|plan)" },
 				{ value: "tool-activity", label: "tool-activity", description: "Set tool display verbosity (compact|full|off)" },
+				{ value: "magpie", label: "magpie", description: "Configure local Magpie usage reporting (on|off|status|url)" },
 				{ value: "refresh", label: "refresh", description: "Refresh models from local agy acp" },
 			];
 
@@ -1670,6 +1735,16 @@ export default function agyAcpUiExtension(pi: ExtensionAPI): void {
 					{ value: "tool-activity off", label: "off", description: "Hide tool activity lines" },
 				];
 				const matched = levels.filter((l) => l.label.startsWith(secondPrefix));
+				return matched.length > 0 ? matched : null;
+			}
+			if (first === "magpie") {
+				const opts = [
+					{ value: "magpie status", label: "status", description: "Show Magpie usage reporting status & counters" },
+					{ value: "magpie on", label: "on", description: "Enable non-proxy Magpie usage reporting (default)" },
+					{ value: "magpie off", label: "off", description: "Disable Magpie usage reporting" },
+					{ value: "magpie url", label: "url", description: "Set or reset Magpie gateway URL" },
+				];
+				const matched = opts.filter((o) => o.label.startsWith(secondPrefix));
 				return matched.length > 0 ? matched : null;
 			}
 			return null;
@@ -1795,6 +1870,52 @@ export default function agyAcpUiExtension(pi: ExtensionAPI): void {
 				return;
 			}
 
+			if (sub === "magpie") {
+				const action = (parts[1] ?? "status").toLowerCase();
+				if (action === "on" || action === "off") {
+					config = { ...config, magpieUsage: action === "on" };
+					saveConfig(config);
+					ctx.ui.notify(
+						`Magpie usage reporting: ${action} (${buildMagpieUsageEndpoint(config.magpieUrl)})`,
+						"info",
+					);
+					return;
+				}
+				if (action === "url") {
+					const rawUrl = parts[2];
+					if (!rawUrl) {
+						ctx.ui.notify(
+							`Current Magpie URL: ${config.magpieUrl}\nUsage: /agy magpie url <http://127.0.0.1:3425|reset>`,
+							"info",
+						);
+						return;
+					}
+					const nextUrl = rawUrl.toLowerCase() === "reset" ? DEFAULT_MAGPIE_URL : normalizeMagpieBaseUrl(rawUrl);
+					config = { ...config, magpieUrl: nextUrl };
+					saveConfig(config);
+					ctx.ui.notify(`Magpie usage endpoint set to: ${buildMagpieUsageEndpoint(nextUrl)}`, "info");
+					return;
+				}
+				if (action !== "status") {
+					ctx.ui.notify("Usage: /agy magpie [status|on|off|url <baseUrl|reset>]", "warning");
+					return;
+				}
+				const effective = resolveEffectiveMagpieConfig({ enabled: config.magpieUsage, baseUrl: config.magpieUrl });
+				const stats = magpieReporter.getStats();
+				const lines = [
+					"Magpie Usage Reporting (Non-proxy Accounting)",
+					`Enabled: ${effective.enabled ? "on" : "off"}`,
+					`Endpoint: ${buildMagpieUsageEndpoint(effective.baseUrl)}`,
+					`Session totals: accepted=${stats.accepted} | skipped=${stats.skipped} | failed=${stats.failed}`,
+				];
+				if (stats.lastOutcome) {
+					lines.push(`Last result: ${stats.lastOutcome}${stats.lastError ? ` (${stats.lastError})` : ""}`);
+				}
+				lines.push("Commands: /agy magpie [on|off|status|url <baseUrl|reset>]");
+				ctx.ui.notify(lines.join("\n"), "info");
+				return;
+			}
+
 			if (sub === "refresh") {
 				ctx.ui.notify("Discovering models from local `agy acp`…", "info");
 				try {
@@ -1816,14 +1937,16 @@ export default function agyAcpUiExtension(pi: ExtensionAPI): void {
 
 			const agy = resolveAgyBinary();
 			const account = resolveCurrentAccountSnapshot();
+			const effectiveMagpie = resolveEffectiveMagpieConfig({ enabled: config.magpieUsage, baseUrl: config.magpieUrl });
 			const lines = [
 				`Antigravity CLI (ACP UI) v${EXTENSION_VERSION}`,
 				`Account: ${formatAccountSummary(account)}`,
 				`Binary: ${agy ?? "not found"}`,
 				`Mode: ${config.mode} | Tool activity: ${config.toolActivity}`,
+				`Magpie usage: ${effectiveMagpie.enabled ? `on (${effectiveMagpie.baseUrl})` : "off"}`,
 				`Warm sessions: ${warmBindings.size}`,
 				`Models (${models.length}): ${models.map((m) => m.id).join(", ")}`,
-				"Commands: /agy [status|account|usage|quota|credits|mode|tool-activity|refresh]",
+				"Commands: /agy [status|account|usage|quota|credits|mode|tool-activity|magpie|refresh]",
 			];
 			ctx.ui.notify(lines.join("\n"), "info");
 		},
