@@ -1,5 +1,6 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
+	calculateCost,
 	createAssistantMessageEventStream,
 	type AssistantMessage,
 	type AssistantMessageEventStream,
@@ -39,10 +40,11 @@ import {
 	normalizeMagpieBaseUrl,
 	resolveEffectiveMagpieConfig,
 } from "./magpie-usage.js";
+import { costsEqual, hasNonZeroCost, resolveModelCost } from "./pricing.js";
 
 const PROVIDER_ID = "agy";
 const API_ID = "agy-acp-ui";
-const EXTENSION_VERSION = "0.3.1";
+const EXTENSION_VERSION = "0.3.2";
 const ACP_PROTOCOL_VERSION = 1;
 const DEFAULT_INIT_TIMEOUT_MS = 30_000;
 const DEFAULT_OP_TIMEOUT_MS = 60_000;
@@ -113,8 +115,6 @@ interface JsonRpcMessage {
 type AcpContentBlock =
 	| { type: "text"; text: string }
 	| { type: "image"; mimeType: string; data: string };
-
-const ZERO_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } as const;
 
 function resolvePiAgentDir(): string {
 	const custom = process.env.PI_CODING_AGENT_DIR?.trim();
@@ -348,7 +348,7 @@ function buildModel(
 		reasoning: Boolean(hasVariants),
 		...(thinkingLevelMap ? { thinkingLevelMap } : {}),
 		input: ["text", "image"],
-		cost: { ...ZERO_COST },
+		cost: resolveModelCost(id),
 		contextWindow: isClaude ? 1_000_000 : 1_048_576,
 		maxTokens: 65_536,
 	};
@@ -1555,6 +1555,8 @@ export default function agyAcpUiExtension(pi: ExtensionAPI): void {
 						totalTokens: total,
 						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 					};
+					const pricingModel = hasNonZeroCost(model.cost) ? model : { ...model, cost: resolveModelCost(model.id) };
+					calculateCost(pricingModel, writer.message.usage);
 				}
 
 				const stopReason = promptResult?.stopReason;
@@ -1629,9 +1631,23 @@ export default function agyAcpUiExtension(pi: ExtensionAPI): void {
 		getModels: () => models,
 		async refreshModels(context: RefreshModelsContext) {
 			if (!context.allowNetwork) {
-				const restored = restorePersistedModels(context.stored?.models ?? []);
+				const storedModels = context.stored?.models ?? [];
+				const restored = restorePersistedModels(storedModels);
 				if (restored.length === 0) return;
+				const storedCosts = new Map<string, Partial<Model<typeof API_ID>>["cost"]>();
+				for (const raw of storedModels) {
+					if (!raw || typeof raw !== "object") continue;
+					const entry = raw as Partial<Model<typeof API_ID>>;
+					if (entry.provider !== PROVIDER_ID || entry.api !== API_ID) continue;
+					const id = typeof entry.id === "string" ? entry.id.trim() : "";
+					if (!id || storedCosts.has(id)) continue;
+					storedCosts.set(id, entry.cost);
+				}
+				const costChanged = restored.some((m) => !costsEqual(storedCosts.get(m.id), m.cost));
 				await context.publish({
+					...(costChanged
+						? { persist: { models: restored, checkedAt: context.stored?.checkedAt ?? Date.now() } }
+						: {}),
 					update: () => {
 						models = restored;
 					},

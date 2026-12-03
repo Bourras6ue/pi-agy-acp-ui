@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.2] - 2026-12-04
+
+### Fixed
+- Added explicit standard USD / 1M token pricing (`src/pricing.ts`) for all `agy/*` ACP models (`gemini-4-neon`, `gemini-4-carbon`, `gemini-4-hydrogen`, `gemini-4-argon`, `claude-opus-5-5`, `claude-sonnet-5-5`, and the three `gemini-pro-orchestrator*` models), with lazy fallback lookup against `@earendil-works/pi-ai` built-in Google/Anthropic catalogs for future dynamic models.
+- Populated `usage.cost` after each turn via `calculateCost(model, usage)` from `@earendil-works/pi-ai` (falling back to `resolveModelCost(model.id)` when an older zero-cost model snapshot is passed), fixing `$0.00` display in Pi session logs and Orca usage panels while preserving `usage.totalTokens` context tracking.
+- Automatically migrated persisted zero-cost `agy` entries in `~/.pi/agent/models-store.json` during offline `refreshModels` restoration without requiring manual `/agy refresh`.
+
 ## [0.3.1] - 2026-12-03
 
 ### Added
