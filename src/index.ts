@@ -42,11 +42,11 @@ import {
 
 const PROVIDER_ID = "agy";
 const API_ID = "agy-acp-ui";
-const EXTENSION_VERSION = "0.3.0";
+const EXTENSION_VERSION = "0.3.1";
 const ACP_PROTOCOL_VERSION = 1;
 const DEFAULT_INIT_TIMEOUT_MS = 30_000;
 const DEFAULT_OP_TIMEOUT_MS = 60_000;
-const DEFAULT_IDLE_EVICT_MS = 10 * 60_000;
+const DEFAULT_IDLE_EVICT_MS = 30 * 60_000;
 const MAX_WARM_SESSIONS = 4;
 
 type AgyMode = "yolo" | "accept-edits" | "default" | "plan";

@@ -16,7 +16,7 @@ Compliant third-party ACP UI provider package for [Pi](https://pi.dev) that wrap
   - Preserves Antigravity's native agent loop, tools, and auth without token extraction, binary patching, prompt cloaking, or external MCP tool hijacking.
   - Bridges `session/request_permission` and `elicitation/create` directly to Pi's interactive UI.
 - **Session continuity & hygiene**:
-  - Keeps warm `agy acp` sessions in memory (up to 4, 10-minute idle eviction) and persists Pi-to-ACP session bindings for cross-restart `session/resume`.
+  - Keeps warm `agy acp` sessions in memory (up to 4, 30-minute idle eviction) and persists Pi-to-ACP session bindings for cross-restart `session/resume`.
   - Automatically cleans up ephemeral sessions when Pi runs with `--no-session`.
 
 - **Non-proxy Magpie usage reporting (optional, default on)**:
@@ -30,10 +30,13 @@ pi-agy-acp-ui/
 ├── package.json          # Pi package manifest ("pi.extensions": ["./extensions/index.ts"])
 ├── extensions/
 │   └── index.ts          # Extension entry point
+├── hooks/
+│   ├── magpie-usage-hook.mjs  # Optional global Antigravity App / CLI PostInvocation & Stop hook
+│   └── magpie-usage-hook.cmd  # Windows wrapper for ~/.gemini/config/hooks.json
 ├── src/
 │   ├── index.ts          # ACP client, provider registration, session lifecycle, /agy commands
 │   ├── account-usage.ts  # Compliant official `agy` CLI account & quota queries and formatting
-│   ├── child-env.ts      # Child-process env filtering for clean status-hook behavior
+│   ├── child-env.ts      # Child-process env filtering & duplicate-hook guard
 │   └── magpie-usage.ts   # Non-proxy post-turn accounting reporter for local Magpie
 ├── tsconfig.json
 ├── CHANGELOG.md

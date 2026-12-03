@@ -24,5 +24,8 @@ export function buildAgyChildEnv(baseEnv: NodeJS.ProcessEnv = process.env): Node
 		if (STRIPPED_ORCA_HOOK_VARS.has(key.toUpperCase())) continue;
 		out[key] = value;
 	}
+	// Tell the optional global Antigravity Magpie usage hook that `pi-agy-acp-ui`
+	// already owns reporting for this child process, preventing double-reporting.
+	out.PI_AGY_ACP_UI_MANAGED = "1";
 	return out;
 }

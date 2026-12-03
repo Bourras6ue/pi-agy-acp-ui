@@ -1,6 +1,6 @@
 {
   "name": "pi-agy-acp-ui",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Compliant third-party ACP UI provider for Pi using the unmodified official Google Antigravity CLI (agy acp)",
   "type": "module",
   "license": "MIT",
@@ -24,6 +24,7 @@
   ],
   "files": [
     "extensions",
+    "hooks",
     "src",
     "README.md",
     "CHANGELOG.md",

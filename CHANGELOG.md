@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.3.1] - 2026-12-03
+
+### Added
+- Added standalone Antigravity App & CLI global hook (`hooks/magpie-usage-hook.mjs` + `.cmd`) for `PostInvocation` / `Stop` to report direct Antigravity App and standalone `agy` CLI usage to local Magpie under unified `provider: "antigravity"` (omitting `session` so Magpie automatically deduplicates against Antigravity local session files).
+- Marked `pi-agy-acp-ui` child `agy` processes with `PI_AGY_ACP_UI_MANAGED=1` in `src/child-env.ts` so Pi-managed ACP turns are never double-reported by the global hook.
+
+### Changed
+- Increased warm `agy acp` session idle eviction timeout from 10 minutes to 30 minutes (`DEFAULT_IDLE_EVICT_MS`).
+
 ## [0.3.0] - 2026-12-03
 
 ### Added
