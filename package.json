@@ -1,0 +1,44 @@
+{
+  "name": "pi-agy-acp-ui",
+  "version": "0.2.1",
+  "description": "Compliant third-party ACP UI provider for Pi using the unmodified official Google Antigravity CLI (agy acp)",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Bourras6ue/pi-agy-acp-ui.git"
+  },
+  "homepage": "https://github.com/Bourras6ue/pi-agy-acp-ui#readme",
+  "bugs": {
+    "url": "https://github.com/Bourras6ue/pi-agy-acp-ui/issues"
+  },
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "antigravity",
+    "agy",
+    "acp",
+    "agent-client-protocol",
+    "claude",
+    "gemini"
+  ],
+  "files": [
+    "extensions",
+    "src",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "pi": {
+    "extensions": [
+      "./extensions/index.ts"
+    ]
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*"
+  }
+}
