@@ -7,10 +7,49 @@ import type { Message } from "@earendil-works/pi-ai";
  */
 export const DEFAULT_ALLOWED_SYSTEM_SECTIONS = ["paseo_system_prompt"] as const;
 
+function systemMessageText(content: Message["content"]): string {
+	if (typeof content === "string") return content;
+	if (!Array.isArray(content)) return "";
+	const parts: string[] = [];
+	for (const block of content) {
+		if (block && typeof block === "object" && block.type === "text" && typeof block.text === "string") {
+			parts.push(block.text);
+		}
+	}
+	return parts.join("\n");
+}
+
+function escapeRegExp(literal: string): string {
+	return literal.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+}
+
+/**
+ * Extract the latest self-delimiting `<sectionName>...</sectionName>` block from
+ * a flattened system prompt string. Pi collapses structured `sections` into plain
+ * `content` whenever any extension returns `{ systemPrompt }` from `before_agent_start`.
+ */
+export function extractTaggedSectionFromText(text: string, sectionName: string): string | undefined {
+	if (!text || !sectionName) return undefined;
+	const escaped = escapeRegExp(sectionName);
+	const re = new RegExp(`<${escaped}>[\\s\\S]*?<\\/${escaped}>`, "gu");
+	let lastMatch: string | undefined;
+	for (const match of text.matchAll(re)) {
+		const candidate = match[0]?.trim();
+		if (candidate) lastMatch = candidate;
+	}
+	return lastMatch;
+}
+
 /**
  * Replay Pi transcript system messages in order and extract only allowlisted
- * section entries. Later string entries replace earlier ones; `null` removes
- * a section, matching Pi's `SystemMessage.sections` contract.
+ * host section entries.
+ *
+ * 1. Structured `message.sections` is authoritative when present (string sets,
+ *    `null` deletes, matching Pi's `SystemMessage.sections` contract).
+ * 2. When another extension returns `{ systemPrompt }` in `before_agent_start`,
+ *    Pi's forced-prompt projection flattens all sections into `message.content`
+ *    and strips `message.sections`. In that case, extract only exact allowlisted
+ *    `<sectionName>...</sectionName>` blocks from `message.content`.
  */
 export function extractAllowedSystemPrompt(
 	messages: readonly Message[],
@@ -23,18 +62,30 @@ export function extractAllowedSystemPrompt(
 	for (const message of messages) {
 		if (message.role !== "system") continue;
 		const sections = message.sections;
-		if (!sections || typeof sections !== "object") continue;
-		for (const [key, value] of Object.entries(sections)) {
-			if (!allowSet.has(key)) continue;
-			if (value === null) {
-				resolved.delete(key);
-			} else if (typeof value === "string") {
-				const trimmed = value.trim();
-				if (trimmed) {
-					resolved.set(key, trimmed);
-				} else {
+		if (sections && typeof sections === "object") {
+			for (const [key, value] of Object.entries(sections)) {
+				if (!allowSet.has(key)) continue;
+				if (value === null) {
 					resolved.delete(key);
+				} else if (typeof value === "string") {
+					const trimmed = value.trim();
+					if (trimmed) {
+						resolved.set(key, trimmed);
+					} else {
+						resolved.delete(key);
+					}
 				}
+			}
+			continue;
+		}
+
+		// Fallback for Pi forced-prompt projection where `sections` was flattened into `content`.
+		const flatText = systemMessageText(message.content);
+		if (!flatText) continue;
+		for (const key of allowedSections) {
+			const tagged = extractTaggedSectionFromText(flatText, key);
+			if (tagged) {
+				resolved.set(key, tagged);
 			}
 		}
 	}
