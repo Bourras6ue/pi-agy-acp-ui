@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.4.0] - 2026-12-29
+
+### Added
+- **Native Pi tool cards & pure thinking separation (`native` default mode)**:
+  - Separated `agent_thought_chunk` into pure Pi thinking blocks, keeping tool calls and plans out of thinking text (`src/tool-bridge.ts`, `src/mirror-tools.ts`).
+  - Bridged in-flight `agy acp` tool calls across Pi `toolUse` sub-turns with a 50ms parallel batch window, streaming `onUpdate` progress, command exit codes, and line-numbered diffs, while keeping token usage, cost, and Magpie telemetry recorded once on the final sub-turn.
+  - Wrapped Pi built-in `read`, `edit`, `write`, and `bash` tools (passing non-`agy` calls straight through to Pi's local built-ins) alongside `agy_search` and `agy_tool` (active only while using `agy/*` in `native` mode), aligning with Paseo's native tool detail types and restoring folded reasoning in `better-paseo` standard view.
+  - Kept `/agy tool-activity [native|compact|full|off]` so users can switch back to legacy thinking-block output at any time.
+- **Dedicated Plan / step progress widget (`src/plan-widget.ts`)**:
+  - Rendered ACP `plan` and `update_steps` updates via `ctx.ui.setWidget("agy-plan", string[])` for full terminal TUI and Paseo RPC compatibility, with automatic cleanup on turn end, error, cancel, or model switch.
+- **Allowlisted host `systemPrompt.append` forwarding (`src/system-prompt.ts`)**:
+  - Forwarded only the allowlisted `paseo_system_prompt` section (excluding all Pi system prompt sections and `paseo_tools`) via official `_meta.antigravity.systemPrompt.append` on `session/new` when advertised by `initialize`, never duplicating on `session/resume` or `session/load`.
+  - Added flattened-content tag fallback so `paseo_system_prompt` still extracts cleanly when another extension returns `{ systemPrompt }` from `before_agent_start`.
+  - Added `/agy system-prompt [status|on|off]` toggle (default `on`); `mcpServers` remains `[]`.
+- **Structured `elicitation/create` form UI**:
+  - Upgraded `handleElicitation` to parse `requestedSchema.properties` and present `oneOf`/`enum` single-select lists via `ctx.ui.select()` (including `<field>_other` custom input), `boolean` via `ctx.ui.confirm()`, multi-select `array` lists, and typed `string`/`number` inputs keyed to exact schema property names.
+
+### Fixed
+- **False context-overflow auto-compaction on multi-step tool turns (`src/usage.ts`, `test/usage.test.ts`)**: Split cumulative multi-step `agy` prompt usage into single-step `AssistantMessage.usage` (bounded by real `usage_update.used` context occupancy, with multi-step average fallback) plus a separate `pi.appendUsage({ kind: "agy_turn_steps", ... })` entry, preventing Pi's `isContextOverflow()` from misclassifying cumulative cache reads as context overflow while conserving exact session token/cost totals, cache hit rate, tiered pricing, and full unsplit Magpie telemetry.
+- Prioritized explicit `nativeName` classification before `rawInput` and broad ACP `kind`, preventing `call_mcp_tool` (`kind: "execute"`) from mapping to `bash` and `write_file` (`kind: "edit"`) from mapping to `edit`.
+- Suppressed empty `{}` `rawOutput` serialization, duplicate bash exit-code prefixes, oversized multiline titles, mid-flight `mirrorName` drift, and relayed `<uuid>:<callId>` subagent calls.
+- Committed synced session state and detached active turn handles before ending streams, guarded subsequent prompts behind `lastCleanupPromise`, synchronized `before_agent_start` `selectedTools`, and flagged silent `agy` executor errors (`⚠ agent executor error: ...`) as turn failures.
+
 ## [0.3.2] - 2026-12-04
 
 ### Fixed

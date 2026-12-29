@@ -1,6 +1,5 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
-	calculateCost,
 	createAssistantMessageEventStream,
 	type AssistantMessage,
 	type AssistantMessageEventStream,
@@ -41,7 +40,8 @@ import {
 	normalizeMagpieBaseUrl,
 	resolveEffectiveMagpieConfig,
 } from "./magpie-usage.js";
-import { costsEqual, hasNonZeroCost, resolveModelCost } from "./pricing.js";
+import { costsEqual, resolveModelCost } from "./pricing.js";
+import { buildTurnUsage, emptyUsage, type TurnUsageSplitPolicy } from "./usage.js";
 import { MirrorToolActivator, registerMirrorTools } from "./mirror-tools.js";
 import { PlanWidgetController } from "./plan-widget.js";
 import {
@@ -58,7 +58,7 @@ import {
 
 const PROVIDER_ID = "agy";
 const API_ID = "agy-acp-ui";
-const EXTENSION_VERSION = "0.3.2";
+const EXTENSION_VERSION = "0.4.0";
 const ACP_PROTOCOL_VERSION = 1;
 const DEFAULT_INIT_TIMEOUT_MS = 30_000;
 const DEFAULT_OP_TIMEOUT_MS = 60_000;
@@ -519,17 +519,6 @@ function resolveDesiredEffort(
 		if (allowed.has(level)) return level;
 	}
 	return [...allowed][0];
-}
-
-function emptyUsage(): Usage {
-	return {
-		input: 0,
-		output: 0,
-		cacheRead: 0,
-		cacheWrite: 0,
-		totalTokens: 0,
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-	};
 }
 
 class PiStreamWriter {
@@ -1314,11 +1303,151 @@ export default function agyAcpUiExtension(pi: ExtensionAPI): void {
 	async function handleElicitation(params: Record<string, unknown>): Promise<unknown> {
 		const ctx = activeCtx;
 		if (!ctx?.hasUI) return { action: "cancel" };
-		const message = String(params.message ?? "Antigravity asks:");
+		const topMessage = typeof params.message === "string" && params.message.trim() ? params.message.trim() : "Antigravity asks:";
+		const schema =
+			params.requestedSchema && typeof params.requestedSchema === "object" && !Array.isArray(params.requestedSchema)
+				? (params.requestedSchema as Record<string, unknown>)
+				: undefined;
+		const properties =
+			schema?.properties && typeof schema.properties === "object" && !Array.isArray(schema.properties)
+				? (schema.properties as Record<string, Record<string, unknown>>)
+				: undefined;
+		const requiredSet = new Set(Array.isArray(schema?.required) ? schema.required.map(String) : []);
+
+		if (!properties || Object.keys(properties).length === 0) {
+			try {
+				const answer = await ctx.ui.input(topMessage);
+				if (answer === undefined) return { action: "cancel" };
+				return { action: "accept", content: { answer } };
+			} catch {
+				return { action: "cancel" };
+			}
+		}
+
+		const extractChoices = (prop: Record<string, unknown>): Array<{ value: string; label: string }> => {
+			if (Array.isArray(prop.oneOf)) {
+				const out: Array<{ value: string; label: string }> = [];
+				for (const item of prop.oneOf) {
+					if (!item || typeof item !== "object") continue;
+					const rec = item as Record<string, unknown>;
+					if (rec.const === undefined) continue;
+					const value = String(rec.const);
+					const label = typeof rec.title === "string" && rec.title.trim() ? rec.title.trim() : value;
+					out.push({ value, label });
+				}
+				if (out.length > 0) return out;
+			}
+			if (Array.isArray(prop.enum)) {
+				const enumNames = Array.isArray(prop.enumNames) ? prop.enumNames : [];
+				return prop.enum.map((v, idx) => {
+					const value = String(v);
+					const name = typeof enumNames[idx] === "string" && String(enumNames[idx]).trim() ? String(enumNames[idx]).trim() : value;
+					return { value, label: name };
+				});
+			}
+			return [];
+		};
+
+		const propEntries = Object.entries(properties);
+		const consumedOtherKeys = new Set<string>();
+		for (const [key] of propEntries) {
+			const otherKey = `${key}_other`;
+			if (otherKey in properties) consumedOtherKeys.add(otherKey);
+		}
+
+		const content: Record<string, unknown> = {};
 		try {
-			const answer = await ctx.ui.input(message);
-			if (answer === undefined) return { action: "cancel" };
-			return { action: "accept", content: { answer } };
+			for (const [key, prop] of propEntries) {
+				if (consumedOtherKeys.has(key)) continue;
+				if (!prop || typeof prop !== "object") continue;
+				const fieldTitle =
+					typeof prop.title === "string" && prop.title.trim()
+						? prop.title.trim()
+						: typeof prop.description === "string" && prop.description.trim()
+							? prop.description.trim()
+							: key;
+				const promptHeader = propEntries.length === 1 || (propEntries.length === 2 && consumedOtherKeys.has(`${key}_other`))
+					? `${topMessage}${fieldTitle && fieldTitle !== topMessage && fieldTitle !== key ? `\n${fieldTitle}` : ""}`
+					: `${topMessage}\n${fieldTitle}`;
+
+				const singleChoices = extractChoices(prop);
+				const otherKey = `${key}_other`;
+				const hasOtherField = otherKey in properties;
+
+				if (singleChoices.length > 0) {
+					const labels = singleChoices.map((c, idx) => `${idx + 1}. ${c.label}`);
+					const otherLabel = hasOtherField ? `${labels.length + 1}. Other (custom input)…` : undefined;
+					const options = otherLabel ? [...labels, otherLabel] : labels;
+					const picked = await ctx.ui.select(promptHeader, options);
+					if (picked === undefined) return { action: "cancel" };
+					if (otherLabel && picked === otherLabel) {
+						const otherDesc =
+							typeof properties[otherKey]?.description === "string"
+								? String(properties[otherKey].description)
+								: "Enter custom answer:";
+						const custom = await ctx.ui.input(`${promptHeader}\n${otherDesc}`);
+						if (custom === undefined) return { action: "cancel" };
+						content[otherKey] = custom;
+					} else {
+						const idx = labels.indexOf(picked);
+						const chosen = idx >= 0 ? singleChoices[idx] : undefined;
+						if (chosen) content[key] = chosen.value;
+					}
+					continue;
+				}
+
+				if (prop.type === "boolean") {
+					const confirmed = await ctx.ui.confirm(topMessage, fieldTitle);
+					content[key] = confirmed;
+					continue;
+				}
+
+				if (prop.type === "array") {
+					const itemsSchema =
+						prop.items && typeof prop.items === "object" && !Array.isArray(prop.items)
+							? (prop.items as Record<string, unknown>)
+							: undefined;
+					const multiChoices = itemsSchema ? extractChoices(itemsSchema) : [];
+					if (multiChoices.length > 0) {
+						const listing = multiChoices.map((c, idx) => `${idx + 1}. ${c.label}`).join("\n");
+						const raw = await ctx.ui.input(
+							`${promptHeader}\n${listing}\nEnter numbers or values separated by commas:`,
+						);
+						if (raw === undefined) return { action: "cancel" };
+						const tokens = raw
+							.split(/[,，]/u)
+							.map((t) => t.trim())
+							.filter(Boolean);
+						const selected: string[] = [];
+						for (const token of tokens) {
+							const asNum = Number(token);
+							if (Number.isInteger(asNum) && asNum >= 1 && asNum <= multiChoices.length) {
+								selected.push(multiChoices[asNum - 1]!.value);
+								continue;
+							}
+							const byLabel = multiChoices.find(
+								(c) => c.value.toLowerCase() === token.toLowerCase() || c.label.toLowerCase() === token.toLowerCase(),
+							);
+							selected.push(byLabel ? byLabel.value : token);
+						}
+						content[key] = [...new Set(selected)];
+						continue;
+					}
+				}
+
+				const placeholder =
+					typeof prop.default === "string" || typeof prop.default === "number" ? String(prop.default) : undefined;
+				const raw = await ctx.ui.input(promptHeader, placeholder);
+				if (raw === undefined) return { action: "cancel" };
+				if (!raw && !requiredSet.has(key)) continue;
+				if (prop.type === "number" || prop.type === "integer") {
+					const parsed = Number(raw);
+					content[key] = Number.isFinite(parsed) ? parsed : raw;
+				} else {
+					content[key] = raw;
+				}
+			}
+			return { action: "accept", content };
 		} catch {
 			return { action: "cancel" };
 		}
@@ -1496,38 +1625,32 @@ export default function agyAcpUiExtension(pi: ExtensionAPI): void {
 		}
 	}
 
-	function buildUsageFromPromptResult(
+	function recordExtraTurnUsage(
 		model: Model<typeof API_ID>,
-		rawUsage: Record<string, number> | undefined,
-		latestContextUsed: number | undefined,
-	): { usage: Usage; thoughtTokens: number } {
-		if (!rawUsage) {
-			const usage = emptyUsage();
-			if (latestContextUsed !== undefined && latestContextUsed > 0) {
-				usage.totalTokens = latestContextUsed;
-			}
-			return { usage, thoughtTokens: 0 };
+		extraUsage: Usage | undefined,
+		isSessionTurn: boolean,
+	): boolean {
+		if (!isSessionTurn || !extraUsage || typeof pi.appendUsage !== "function") {
+			return false;
 		}
-		const input = typeof rawUsage.inputTokens === "number" ? rawUsage.inputTokens : 0;
-		const output = typeof rawUsage.outputTokens === "number" ? rawUsage.outputTokens : 0;
-		const cacheRead = typeof rawUsage.cachedReadTokens === "number" ? rawUsage.cachedReadTokens : 0;
-		const cacheWrite = typeof rawUsage.cachedWriteTokens === "number" ? rawUsage.cachedWriteTokens : 0;
-		const thought = typeof rawUsage.thoughtTokens === "number" ? rawUsage.thoughtTokens : 0;
-		const total =
-			latestContextUsed ??
-			(typeof rawUsage.totalTokens === "number" ? rawUsage.totalTokens : input + output + cacheRead + cacheWrite);
-		const usage: Usage = {
-			input,
-			output,
-			cacheRead,
-			cacheWrite,
-			...(thought > 0 ? { reasoning: thought } : {}),
-			totalTokens: total,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		};
-		const pricingModel = hasNonZeroCost(model.cost) ? model : { ...model, cost: resolveModelCost(model.id) };
-		calculateCost(pricingModel, usage);
-		return { usage, thoughtTokens: thought };
+		try {
+			pi.appendUsage({
+				kind: "agy_turn_steps",
+				provider: model.provider,
+				model: model.id,
+				usage: extraUsage,
+				note: "Cumulative multi-step agy turn prompt usage",
+			});
+			return true;
+		} catch {
+			// Best-effort bookkeeping: e.g. extension invalidated mid-turn on reload must not fail a completed turn.
+			return false;
+		}
+	}
+
+	function resolveTurnSplitPolicy(isSessionTurn: boolean): TurnUsageSplitPolicy {
+		if (!isSessionTurn) return "none";
+		return typeof pi.appendUsage === "function" ? "split" : "cap-overflow-only";
 	}
 
 	function reportMagpieTurn(
@@ -1640,6 +1763,7 @@ export default function agyAcpUiExtension(pi: ExtensionAPI): void {
 		piSessionId: string | undefined,
 		persistOnDisk: boolean,
 		ephemeralCreated: boolean,
+		isSessionTurn: boolean,
 		options?: SimpleStreamOptions,
 	): Promise<void> {
 		const outcome = await activeTurn.drainSubturn({
@@ -1712,11 +1836,13 @@ export default function agyAcpUiExtension(pi: ExtensionAPI): void {
 			return;
 		}
 
-		if (activeTurn.finalUsage) {
-			writer.message.usage = activeTurn.finalUsage;
+		const messageUsage = activeTurn.messageUsage ?? activeTurn.finalUsage;
+		if (messageUsage) {
+			writer.message.usage = messageUsage;
 		} else if (activeTurn.latestContextUsed !== undefined && activeTurn.latestContextUsed > 0) {
 			writer.message.usage.totalTokens = activeTurn.latestContextUsed;
 		}
+		const reportedUsage = activeTurn.finalUsage ?? writer.message.usage;
 
 		const executorError = detectExecutorError(outcome.stopReason, activeTurn.lastAssistantText);
 		if (executorError) {
@@ -1730,11 +1856,14 @@ export default function agyAcpUiExtension(pi: ExtensionAPI): void {
 					modelId: model.id,
 					effort: model.reasoning ? binding.effort ?? options?.reasoning : undefined,
 					sessionId: persistOnDisk ? piSessionId : undefined,
-					usage: writer.message.usage,
+					usage: reportedUsage,
 					thoughtTokens: activeTurn.reportedThoughtTokens,
 					status: 500,
 					errorMessage: executorError,
 				});
+			}
+			if (!activeTurn.extraUsageRecorded && recordExtraTurnUsage(model, activeTurn.extraUsage, isSessionTurn)) {
+				activeTurn.extraUsageRecorded = true;
 			}
 			const cleanup = scheduleNativeTurnCleanup(binding, activeTurn, ephemeralCreated);
 			writer.fail(err, false);
@@ -1751,10 +1880,14 @@ export default function agyAcpUiExtension(pi: ExtensionAPI): void {
 				modelId: model.id,
 				effort: model.reasoning ? binding.effort ?? options?.reasoning : undefined,
 				sessionId: persistOnDisk ? piSessionId : undefined,
-				usage: writer.message.usage,
+				usage: reportedUsage,
 				thoughtTokens: activeTurn.reportedThoughtTokens,
 				status: 200,
 			});
+		}
+
+		if (!activeTurn.extraUsageRecorded && recordExtraTurnUsage(model, activeTurn.extraUsage, isSessionTurn)) {
+			activeTurn.extraUsageRecorded = true;
 		}
 
 		// Commit synced state and detach the active turn BEFORE ending the stream so an
@@ -1771,7 +1904,9 @@ export default function agyAcpUiExtension(pi: ExtensionAPI): void {
 		options?: SimpleStreamOptions,
 	): AssistantMessageEventStream {
 		const writer = new PiStreamWriter(model);
-		const persistent = Boolean(options?.sessionId) && options?.cacheRetention !== "none";
+		const isSessionTurn = options?.cacheRetention !== "none";
+		const splitPolicy = resolveTurnSplitPolicy(isSessionTurn);
+		const persistent = Boolean(options?.sessionId) && isSessionTurn;
 		const piSessionId = persistent ? options?.sessionId : undefined;
 		const sessionManager = activeCtx?.sessionManager;
 		const persistOnDisk = Boolean(piSessionId) && (sessionManager ? Boolean(sessionManager.getSessionFile()) : true);
@@ -1788,6 +1923,9 @@ export default function agyAcpUiExtension(pi: ExtensionAPI): void {
 			let firstContentAtMs: number | undefined;
 			let firstTextAtMs: number | undefined;
 			let reportedThoughtTokens = 0;
+			let reportedUsage: Usage | undefined;
+			let extraUsageRecorded = false;
+			let toolCallCount = 0;
 			let usageReported = false;
 			const reportTurnOnce = (status: number, errorMessage?: string) => {
 				if (usageReported) return;
@@ -1799,7 +1937,7 @@ export default function agyAcpUiExtension(pi: ExtensionAPI): void {
 					modelId: model.id,
 					effort: model.reasoning ? binding?.effort ?? options?.reasoning : undefined,
 					sessionId: persistOnDisk ? piSessionId : undefined,
-					usage: writer.message.usage,
+					usage: reportedUsage ?? writer.message.usage,
 					thoughtTokens: reportedThoughtTokens,
 					status,
 					errorMessage,
@@ -1859,6 +1997,9 @@ export default function agyAcpUiExtension(pi: ExtensionAPI): void {
 							}
 							return;
 						}
+						if (kind === "tool_call") {
+							toolCallCount++;
+						}
 						if ((kind === "tool_call" || kind === "plan") && firstContentAtMs === undefined) {
 							firstContentAtMs = Date.now();
 						}
@@ -1872,22 +2013,33 @@ export default function agyAcpUiExtension(pi: ExtensionAPI): void {
 				promptStartMs = Date.now();
 				const promptResult = await binding.client.prompt(binding.state.sessionId, promptBlocks, options?.signal);
 
-				const { usage, thoughtTokens } = buildUsageFromPromptResult(model, promptResult?.usage, latestContextUsed);
-				writer.message.usage = usage;
-				reportedThoughtTokens = thoughtTokens;
+				const usageBreakdown = buildTurnUsage(model, promptResult?.usage, latestContextUsed, {
+					splitPolicy,
+					stepCount: toolCallCount > 0 ? 2 : 1,
+				});
+				reportedUsage = usageBreakdown.fullUsage;
+				reportedThoughtTokens = usageBreakdown.thoughtTokens;
 
 				const stopReason = promptResult?.stopReason;
 				if (stopReason === "cancelled") {
 					throw abortError();
 				}
 
+				writer.message.usage = usageBreakdown.messageUsage;
+
 				const legacyText = messageTextOnly(writer.message);
 				const executorError = detectExecutorError(stopReason ?? "end_turn", legacyText);
 				if (executorError) {
+					if (!extraUsageRecorded && recordExtraTurnUsage(model, usageBreakdown.extraUsage, isSessionTurn)) {
+						extraUsageRecorded = true;
+					}
 					throw new Error(executorError);
 				}
 
 				reportTurnOnce(200);
+				if (!extraUsageRecorded && recordExtraTurnUsage(model, usageBreakdown.extraUsage, isSessionTurn)) {
+					extraUsageRecorded = true;
+				}
 				persistSyncedState(binding, piSessionId, persistOnDisk, dialogue, writer.message);
 				writer.done(stopReason === "max_tokens" || stopReason === "max_turn_requests" ? "length" : "stop");
 			} catch (err) {
@@ -1922,7 +2074,9 @@ export default function agyAcpUiExtension(pi: ExtensionAPI): void {
 		}
 
 		const writer = new PiStreamWriter(model);
-		const persistent = Boolean(options?.sessionId) && options?.cacheRetention !== "none";
+		const isSessionTurn = options?.cacheRetention !== "none";
+		const splitPolicy = resolveTurnSplitPolicy(isSessionTurn);
+		const persistent = Boolean(options?.sessionId) && isSessionTurn;
 		const piSessionId = persistent ? options?.sessionId : undefined;
 		const sessionManager = activeCtx?.sessionManager;
 		const persistOnDisk = Boolean(piSessionId) && (sessionManager ? Boolean(sessionManager.getSessionFile()) : true);
@@ -1959,6 +2113,7 @@ export default function agyAcpUiExtension(pi: ExtensionAPI): void {
 							piSessionId,
 							persistOnDisk,
 							!piSessionId,
+							isSessionTurn,
 							options,
 						);
 						return;
@@ -2061,12 +2216,16 @@ export default function agyAcpUiExtension(pi: ExtensionAPI): void {
 				const promptTask = binding.client
 					.prompt(binding.state.sessionId, promptBlocks, turnBridge.promptAbortController.signal)
 					.then((promptResult) => {
-						const { usage, thoughtTokens } = buildUsageFromPromptResult(
+						const usageBreakdown = buildTurnUsage(
 							model,
 							promptResult?.usage,
 							turnBridge.latestContextUsed,
+							{
+								splitPolicy,
+								stepCount: Math.max(1 + turnBridge.subturnCount, turnBridge.tools.size > 0 ? 2 : 1),
+							},
 						);
-						turnBridge.completePrompt(promptResult?.stopReason ?? "end_turn", usage, thoughtTokens);
+						turnBridge.completePrompt(promptResult?.stopReason ?? "end_turn", usageBreakdown);
 					})
 					.catch((err) => {
 						const aborted =
@@ -2086,6 +2245,7 @@ export default function agyAcpUiExtension(pi: ExtensionAPI): void {
 					piSessionId,
 					persistOnDisk,
 					ephemeralCreated,
+					isSessionTurn,
 					options,
 				);
 			} catch (err) {

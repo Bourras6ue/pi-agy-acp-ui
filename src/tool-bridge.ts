@@ -1,5 +1,6 @@
 import type { AgentToolResult, AgentToolUpdateCallback } from "@earendil-works/pi-agent-core";
 import type { JsonObject, Message, Usage } from "@earendil-works/pi-ai";
+import type { TurnUsageBreakdown } from "./usage.js";
 
 export const BUILTIN_WRAPPED_TOOL_NAMES = ["read", "edit", "write", "bash"] as const;
 export type BuiltinWrappedToolName = (typeof BUILTIN_WRAPPED_TOOL_NAMES)[number];
@@ -853,6 +854,10 @@ export class ActiveTurnBridge {
 	latestContextUsed?: number;
 	reportedThoughtTokens = 0;
 	finalUsage?: Usage;
+	messageUsage?: Usage;
+	extraUsage?: Usage;
+	extraUsageRecorded = false;
+	subturnCount = 0;
 	usageReported = false;
 	promptSettled = false;
 	lastSeenDialogueLength = 0;
@@ -979,11 +984,13 @@ export class ActiveTurnBridge {
 		}
 	}
 
-	completePrompt(stopReason: string, finalUsage: Usage | undefined, thoughtTokens: number): void {
+	completePrompt(stopReason: string, usageBreakdown: TurnUsageBreakdown | undefined): void {
 		if (this.promptSettled) return;
 		this.promptSettled = true;
-		this.finalUsage = finalUsage;
-		this.reportedThoughtTokens = thoughtTokens;
+		this.finalUsage = usageBreakdown?.fullUsage;
+		this.messageUsage = usageBreakdown?.messageUsage;
+		this.extraUsage = usageBreakdown?.extraUsage;
+		this.reportedThoughtTokens = usageBreakdown?.thoughtTokens ?? 0;
 		const fallbackStatus: CanonicalToolStatus = stopReason === "cancelled" ? "cancelled" : "completed";
 		this.settleRemainingTools(fallbackStatus);
 		this.enqueue({ type: "done", stopReason });
@@ -1106,6 +1113,7 @@ export class ActiveTurnBridge {
 		const flushBatch = () => {
 			const toSend = batch.splice(0, batch.length);
 			batchDeadlineMs = undefined;
+			this.subturnCount++;
 			handlers.onToolBatch(toSend);
 			return { kind: "toolUse" as const };
 		};
