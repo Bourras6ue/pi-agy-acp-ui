@@ -14,6 +14,7 @@ import {
 	type TextContent,
 	type ThinkingLevel,
 	type ThinkingLevelMap,
+	type ToolCall,
 	type TranscriptContext,
 	type Usage,
 } from "@earendil-works/pi-ai";
@@ -41,6 +42,18 @@ import {
 	resolveEffectiveMagpieConfig,
 } from "./magpie-usage.js";
 import { costsEqual, hasNonZeroCost, resolveModelCost } from "./pricing.js";
+import { registerMirrorTools, syncMirrorTools } from "./mirror-tools.js";
+import { PlanWidgetController } from "./plan-widget.js";
+import {
+	buildSessionNewMeta,
+	extractAllowedSystemPrompt,
+	supportsSystemPromptAppend,
+} from "./system-prompt.js";
+import {
+	ActiveTurnBridge,
+	hasTrailingNewUserMessage,
+	MirrorToolRegistry,
+} from "./tool-bridge.js";
 
 const PROVIDER_ID = "agy";
 const API_ID = "agy-acp-ui";
@@ -52,12 +65,13 @@ const DEFAULT_IDLE_EVICT_MS = 30 * 60_000;
 const MAX_WARM_SESSIONS = 4;
 
 type AgyMode = "yolo" | "accept-edits" | "default" | "plan";
-type ToolActivityMode = "compact" | "full" | "off";
+type ToolActivityMode = "native" | "compact" | "full" | "off";
 type Effort = "low" | "medium" | "high" | "xhigh" | "max";
 
 interface AgyUiConfig {
 	mode: AgyMode;
 	toolActivity: ToolActivityMode;
+	systemPromptForward: boolean;
 	magpieUsage: boolean;
 	magpieUrl: string;
 }
@@ -196,7 +210,7 @@ function isAgyMode(value: unknown): value is AgyMode {
 }
 
 function isToolActivityMode(value: unknown): value is ToolActivityMode {
-	return value === "compact" || value === "full" || value === "off";
+	return value === "native" || value === "compact" || value === "full" || value === "off";
 }
 
 function loadConfig(): AgyUiConfig {
@@ -204,14 +218,16 @@ function loadConfig(): AgyUiConfig {
 		const raw = JSON.parse(fs.readFileSync(resolveConfigPath(), "utf8")) as Partial<AgyUiConfig>;
 		return {
 			mode: isAgyMode(raw.mode) ? raw.mode : "yolo",
-			toolActivity: isToolActivityMode(raw.toolActivity) ? raw.toolActivity : "compact",
+			toolActivity: isToolActivityMode(raw.toolActivity) ? raw.toolActivity : "native",
+			systemPromptForward: typeof raw.systemPromptForward === "boolean" ? raw.systemPromptForward : true,
 			magpieUsage: typeof raw.magpieUsage === "boolean" ? raw.magpieUsage : true,
 			magpieUrl: normalizeMagpieBaseUrl(raw.magpieUrl),
 		};
 	} catch {
 		return {
 			mode: "yolo",
-			toolActivity: "compact",
+			toolActivity: "native",
+			systemPromptForward: true,
 			magpieUsage: true,
 			magpieUrl: DEFAULT_MAGPIE_URL,
 		};
@@ -566,10 +582,26 @@ class PiStreamWriter {
 		}
 	}
 
-	done(reason: Extract<StopReason, "stop" | "length">): void {
+	toolCall(call: ToolCall): void {
+		if (this.ended) return;
+		this.closeOpen();
+		this.start();
+		const index = this.message.content.length;
+		this.message.content.push(call);
+		this.stream.push({ type: "toolcall_start", contentIndex: index, partial: this.message });
+		this.stream.push({
+			type: "toolcall_delta",
+			contentIndex: index,
+			delta: JSON.stringify(call.arguments ?? {}),
+			partial: this.message,
+		});
+		this.stream.push({ type: "toolcall_end", contentIndex: index, toolCall: call, partial: this.message });
+	}
+
+	done(reason: Extract<StopReason, "stop" | "length" | "toolUse">): void {
 		if (this.ended) return;
 		this.start();
-		if (this.message.content.length === 0) this.ensureOpen("text");
+		if (reason !== "toolUse" && this.message.content.length === 0) this.ensureOpen("text");
 		this.closeOpen();
 		this.ended = true;
 		this.message.stopReason = reason;
@@ -639,6 +671,7 @@ class AgyAcpClient {
 	private exitPromise: Promise<void>;
 	private handlers: AgyAcpHandlers = {};
 	private agentVersion?: string;
+	private supportsAppendSystemPrompt = false;
 
 	constructor(agyBinary: string, cwd: string, options?: { dangerouslySkipPermissions?: boolean }) {
 		const args = options?.dangerouslySkipPermissions ? ["acp", "--dangerously-skip-permissions"] : ["acp"];
@@ -678,11 +711,15 @@ class AgyAcpClient {
 		return this.agentVersion;
 	}
 
+	get canAppendSystemPrompt(): boolean {
+		return this.supportsAppendSystemPrompt;
+	}
+
 	setHandlers(handlers: AgyAcpHandlers): void {
 		this.handlers = handlers;
 	}
 
-	async initialize(signal?: AbortSignal): Promise<{ agentInfo?: { name?: string; version?: string } }> {
+	async initialize(signal?: AbortSignal): Promise<{ agentInfo?: { name?: string; version?: string }; agentCapabilities?: unknown }> {
 		const result = (await this.request(
 			"initialize",
 			{
@@ -700,13 +737,16 @@ class AgyAcpClient {
 			},
 			DEFAULT_INIT_TIMEOUT_MS,
 			signal,
-		)) as { agentInfo?: { name?: string; version?: string } };
+		)) as { agentInfo?: { name?: string; version?: string }; agentCapabilities?: unknown };
 		this.agentVersion = result?.agentInfo?.version;
+		this.supportsAppendSystemPrompt = supportsSystemPromptAppend(result);
 		return result;
 	}
 
-	async newSession(cwd: string, signal?: AbortSignal): Promise<AcpSessionState> {
-		return (await this.request("session/new", { cwd, mcpServers: [] }, DEFAULT_OP_TIMEOUT_MS, signal)) as AcpSessionState;
+	async newSession(cwd: string, signal?: AbortSignal, meta?: Record<string, unknown>): Promise<AcpSessionState> {
+		const params: Record<string, unknown> = { cwd, mcpServers: [] };
+		if (meta) params._meta = meta;
+		return (await this.request("session/new", params, DEFAULT_OP_TIMEOUT_MS, signal)) as AcpSessionState;
 	}
 
 	async resumeSession(sessionId: string, cwd: string, signal?: AbortSignal): Promise<AcpSessionState> {
@@ -957,6 +997,7 @@ interface WarmBinding {
 	syncedFingerprint: string;
 	lastUsedAt: number;
 	busy: boolean;
+	activeTurn?: ActiveTurnBridge;
 }
 
 function dialogueMessages(messages: readonly Message[]): Message[] {
@@ -975,12 +1016,25 @@ function messageTextOnly(message: Message): string {
 	return parts.join("\n");
 }
 
+function messageFingerprintText(message: Message): string {
+	const text = messageTextOnly(message);
+	if (typeof message.content === "string" || !Array.isArray(message.content)) return text;
+	const calls: string[] = [];
+	for (const block of message.content) {
+		if (block.type === "toolCall") {
+			calls.push(`c:${block.id}:${block.name}`);
+		}
+	}
+	if (calls.length === 0) return text;
+	return text ? `${text}\n${calls.join("\n")}` : calls.join("\n");
+}
+
 function fingerprintMessages(messages: readonly Message[]): string {
 	const hash = createHash("sha256");
 	for (const m of messages) {
 		hash.update(m.role);
 		hash.update("\0");
-		hash.update(messageTextOnly(m));
+		hash.update(messageFingerprintText(m));
 		hash.update("\0");
 	}
 	return hash.digest("hex");
@@ -1123,7 +1177,11 @@ export default function agyAcpUiExtension(pi: ExtensionAPI): void {
 	let models: Model<typeof API_ID>[] = [...FALLBACK_MODELS];
 	let activeCtx: ExtensionContext | undefined;
 	const warmBindings = new Map<string, WarmBinding>();
+	const ephemeralBindings = new Map<string, WarmBinding>();
+	const toolRegistry = new MirrorToolRegistry();
+	const planWidget = new PlanWidgetController();
 	const magpieReporter = new MagpieUsageReporter();
+	let latestEphemeralKey: string | undefined;
 	let idleTimer: ReturnType<typeof setInterval> | undefined;
 	let cachedTier: AgyTierInfo | undefined;
 	let cachedAccount: AgyAccountInfo | undefined;
@@ -1310,6 +1368,7 @@ export default function agyAcpUiExtension(pi: ExtensionAPI): void {
 		cwd: string,
 		dialogue: readonly Message[],
 		signal?: AbortSignal,
+		appendSystemPrompt?: string,
 	): Promise<WarmBinding> {
 		const wantSkipPermissions = config.mode === "yolo";
 		let resumeAfterRestart: { acpSessionId: string; syncedCount: number; syncedFingerprint: string } | undefined;
@@ -1398,7 +1457,9 @@ export default function agyAcpUiExtension(pi: ExtensionAPI): void {
 				}
 			}
 
-			state ??= await client.newSession(cwd, signal);
+			// Never send `_meta.antigravity.systemPrompt.append` on resume/load: `agy` stacks duplicates.
+			const newSessionMeta = buildSessionNewMeta(appendSystemPrompt, client.canAppendSystemPrompt);
+			state ??= await client.newSession(cwd, signal, newSessionMeta);
 			recordTierFromState(state);
 			if (notifiedConfigOptions && notifiedConfigOptions.length > 0) {
 				state.configOptions = notifiedConfigOptions;
@@ -1432,7 +1493,235 @@ export default function agyAcpUiExtension(pi: ExtensionAPI): void {
 		}
 	}
 
-	function runTurn(
+	function buildUsageFromPromptResult(
+		model: Model<typeof API_ID>,
+		rawUsage: Record<string, number> | undefined,
+		latestContextUsed: number | undefined,
+	): { usage: Usage; thoughtTokens: number } {
+		if (!rawUsage) {
+			const usage = emptyUsage();
+			if (latestContextUsed !== undefined && latestContextUsed > 0) {
+				usage.totalTokens = latestContextUsed;
+			}
+			return { usage, thoughtTokens: 0 };
+		}
+		const input = typeof rawUsage.inputTokens === "number" ? rawUsage.inputTokens : 0;
+		const output = typeof rawUsage.outputTokens === "number" ? rawUsage.outputTokens : 0;
+		const cacheRead = typeof rawUsage.cachedReadTokens === "number" ? rawUsage.cachedReadTokens : 0;
+		const cacheWrite = typeof rawUsage.cachedWriteTokens === "number" ? rawUsage.cachedWriteTokens : 0;
+		const thought = typeof rawUsage.thoughtTokens === "number" ? rawUsage.thoughtTokens : 0;
+		const total =
+			latestContextUsed ??
+			(typeof rawUsage.totalTokens === "number" ? rawUsage.totalTokens : input + output + cacheRead + cacheWrite);
+		const usage: Usage = {
+			input,
+			output,
+			cacheRead,
+			cacheWrite,
+			...(thought > 0 ? { reasoning: thought } : {}),
+			totalTokens: total,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		};
+		const pricingModel = hasNonZeroCost(model.cost) ? model : { ...model, cost: resolveModelCost(model.id) };
+		calculateCost(pricingModel, usage);
+		return { usage, thoughtTokens: thought };
+	}
+
+	function reportMagpieTurn(
+		turn: {
+			turnStartMs: number;
+			firstContentAtMs?: number;
+			firstTextAtMs?: number;
+			modelId: string;
+			effort?: string;
+			sessionId?: string;
+			usage: Usage;
+			thoughtTokens: number;
+			status: number;
+			errorMessage?: string;
+		},
+	): void {
+		magpieReporter.enqueue(
+			{
+				turnStartMs: turn.turnStartMs,
+				turnEndMs: Date.now(),
+				firstContentAtMs: turn.firstContentAtMs,
+				firstTextAtMs: turn.firstTextAtMs,
+				modelId: turn.modelId,
+				effort: turn.effort,
+				sessionId: turn.sessionId,
+				inputTokens: turn.usage.input,
+				outputTokens: turn.usage.output,
+				cacheReadTokens: turn.usage.cacheRead,
+				cacheWriteTokens: turn.usage.cacheWrite,
+				reasoningTokens: turn.thoughtTokens,
+				status: turn.status,
+				errorMessage: turn.errorMessage,
+			},
+			{ enabled: config.magpieUsage, baseUrl: config.magpieUrl },
+		);
+	}
+
+	function persistSyncedState(
+		binding: WarmBinding,
+		piSessionId: string | undefined,
+		persistOnDisk: boolean,
+		dialogue: readonly Message[],
+		assistantMessage: AssistantMessage,
+	): void {
+		const afterDialogue: Message[] = [...dialogue, assistantMessage];
+		binding.syncedCount = afterDialogue.length;
+		binding.syncedFingerprint = fingerprintMessages(afterDialogue);
+		binding.lastUsedAt = Date.now();
+
+		if (piSessionId && persistOnDisk) {
+			try {
+				upsertSavedSession(piSessionId, {
+					acpSessionId: binding.state.sessionId,
+					cwd: binding.cwd,
+					modelId: binding.modelId,
+					syncedCount: binding.syncedCount,
+					syncedFingerprint: binding.syncedFingerprint,
+					updatedAt: Date.now(),
+				});
+			} catch {
+				// Best-effort persistence: never fail a completed turn on lock contention.
+			}
+		}
+	}
+
+	async function finalizeNativeTurn(
+		binding: WarmBinding,
+		activeTurn: ActiveTurnBridge,
+		ephemeralCreated: boolean,
+	): Promise<void> {
+		if (binding.activeTurn === activeTurn) {
+			binding.activeTurn = undefined;
+		}
+		activeTurn.dispose();
+		planWidget.clear(activeCtx);
+		if (!binding.client.alive) {
+			warmBindings.delete(binding.key);
+		}
+		if (ephemeralCreated) {
+			ephemeralBindings.delete(binding.key);
+			if (latestEphemeralKey === binding.key) latestEphemeralKey = undefined;
+		}
+		await activeTurn.cleanupPromise;
+		binding.busy = false;
+		if (ephemeralCreated) {
+			const sid = binding.state.sessionId;
+			await binding.client.close();
+			removeAgyCliConversation(sid);
+		}
+	}
+
+	async function pumpNativeSubturn(
+		binding: WarmBinding,
+		activeTurn: ActiveTurnBridge,
+		writer: PiStreamWriter,
+		model: Model<typeof API_ID>,
+		dialogue: readonly Message[],
+		piSessionId: string | undefined,
+		persistOnDisk: boolean,
+		ephemeralCreated: boolean,
+		options?: SimpleStreamOptions,
+	): Promise<void> {
+		const outcome = await activeTurn.drainSubturn({
+			onThinking: (delta) => writer.thinking(delta),
+			onText: (delta) => writer.text(delta),
+			onToolBatch: (items) => {
+				for (const item of items) {
+					writer.toolCall({
+						type: "toolCall",
+						id: item.toolCallId,
+						name: item.mirrorName,
+						arguments: item.args,
+					});
+				}
+			},
+			signal: options?.signal,
+		});
+
+		if (outcome.kind === "toolUse") {
+			// Intermediate sub-turns carry zero usage/cost so totals are counted once at the final sub-turn.
+			writer.done("toolUse");
+			return;
+		}
+
+		if (outcome.kind === "error") {
+			const aborted = outcome.aborted || options?.signal?.aborted === true || isAbortError(outcome.error);
+			const usage = activeTurn.finalUsage ?? emptyUsage();
+			if (!activeTurn.usageReported) {
+				activeTurn.usageReported = true;
+				reportMagpieTurn({
+					turnStartMs: activeTurn.promptStartMs ?? activeTurn.turnStartMs,
+					firstContentAtMs: activeTurn.firstContentAtMs,
+					firstTextAtMs: activeTurn.firstTextAtMs,
+					modelId: model.id,
+					effort: model.reasoning ? binding.effort ?? options?.reasoning : undefined,
+					sessionId: persistOnDisk ? piSessionId : undefined,
+					usage,
+					thoughtTokens: activeTurn.reportedThoughtTokens,
+					status: aborted ? 499 : 500,
+					errorMessage: outcome.error instanceof Error ? outcome.error.message : String(outcome.error),
+				});
+			}
+			writer.fail(outcome.error, aborted);
+			await finalizeNativeTurn(binding, activeTurn, ephemeralCreated);
+			return;
+		}
+
+		if (outcome.stopReason === "cancelled") {
+			const err = abortError();
+			const usage = activeTurn.finalUsage ?? emptyUsage();
+			if (!activeTurn.usageReported) {
+				activeTurn.usageReported = true;
+				reportMagpieTurn({
+					turnStartMs: activeTurn.promptStartMs ?? activeTurn.turnStartMs,
+					firstContentAtMs: activeTurn.firstContentAtMs,
+					firstTextAtMs: activeTurn.firstTextAtMs,
+					modelId: model.id,
+					effort: model.reasoning ? binding.effort ?? options?.reasoning : undefined,
+					sessionId: persistOnDisk ? piSessionId : undefined,
+					usage,
+					thoughtTokens: activeTurn.reportedThoughtTokens,
+					status: 499,
+					errorMessage: err.message,
+				});
+			}
+			writer.fail(err, true);
+			await finalizeNativeTurn(binding, activeTurn, ephemeralCreated);
+			return;
+		}
+
+		if (activeTurn.finalUsage) {
+			writer.message.usage = activeTurn.finalUsage;
+		} else if (activeTurn.latestContextUsed !== undefined && activeTurn.latestContextUsed > 0) {
+			writer.message.usage.totalTokens = activeTurn.latestContextUsed;
+		}
+
+		if (!activeTurn.usageReported) {
+			activeTurn.usageReported = true;
+			reportMagpieTurn({
+				turnStartMs: activeTurn.promptStartMs ?? activeTurn.turnStartMs,
+				firstContentAtMs: activeTurn.firstContentAtMs,
+				firstTextAtMs: activeTurn.firstTextAtMs,
+				modelId: model.id,
+				effort: model.reasoning ? binding.effort ?? options?.reasoning : undefined,
+				sessionId: persistOnDisk ? piSessionId : undefined,
+				usage: writer.message.usage,
+				thoughtTokens: activeTurn.reportedThoughtTokens,
+				status: 200,
+			});
+		}
+
+		writer.done(outcome.stopReason === "max_tokens" || outcome.stopReason === "max_turn_requests" ? "length" : "stop");
+		persistSyncedState(binding, piSessionId, persistOnDisk, dialogue, writer.message);
+		await finalizeNativeTurn(binding, activeTurn, ephemeralCreated);
+	}
+
+	function runLegacyTurn(
 		model: Model<typeof API_ID>,
 		context: TranscriptContext,
 		options?: SimpleStreamOptions,
@@ -1445,6 +1734,7 @@ export default function agyAcpUiExtension(pi: ExtensionAPI): void {
 		const key = piSessionId ? `sid:${piSessionId}` : `ephemeral:${Date.now()}:${Math.random().toString(36).slice(2)}`;
 		const cwd = activeCtx?.cwd || process.cwd();
 		const dialogue = dialogueMessages(context.messages);
+		const appendSystemPrompt = config.systemPromptForward ? extractAllowedSystemPrompt(context.messages) : undefined;
 
 		void (async () => {
 			let binding: WarmBinding | undefined;
@@ -1458,31 +1748,32 @@ export default function agyAcpUiExtension(pi: ExtensionAPI): void {
 			const reportTurnOnce = (status: number, errorMessage?: string) => {
 				if (usageReported) return;
 				usageReported = true;
-				magpieReporter.enqueue(
-					{
-						turnStartMs: promptStartMs ?? turnEnteredMs,
-						turnEndMs: Date.now(),
-						firstContentAtMs,
-						firstTextAtMs,
-						modelId: model.id,
-						effort: model.reasoning ? binding?.effort ?? options?.reasoning : undefined,
-						sessionId: persistOnDisk ? piSessionId : undefined,
-						inputTokens: writer.message.usage.input,
-						outputTokens: writer.message.usage.output,
-						cacheReadTokens: writer.message.usage.cacheRead,
-						cacheWriteTokens: writer.message.usage.cacheWrite,
-						reasoningTokens: reportedThoughtTokens,
-						status,
-						errorMessage,
-					},
-					{ enabled: config.magpieUsage, baseUrl: config.magpieUrl },
-				);
+				reportMagpieTurn({
+					turnStartMs: promptStartMs ?? turnEnteredMs,
+					firstContentAtMs,
+					firstTextAtMs,
+					modelId: model.id,
+					effort: model.reasoning ? binding?.effort ?? options?.reasoning : undefined,
+					sessionId: persistOnDisk ? piSessionId : undefined,
+					usage: writer.message.usage,
+					thoughtTokens: reportedThoughtTokens,
+					status,
+					errorMessage,
+				});
 			};
 			try {
 				if (options?.signal?.aborted) throw abortError();
 				writer.start();
 
-				binding = await getOrCreateBinding(key, piSessionId, persistOnDisk, cwd, dialogue, options?.signal);
+				binding = await getOrCreateBinding(
+					key,
+					piSessionId,
+					persistOnDisk,
+					cwd,
+					dialogue,
+					options?.signal,
+					appendSystemPrompt,
+				);
 				ephemeralCreated = !piSessionId;
 				binding.busy = true;
 
@@ -1537,58 +1828,18 @@ export default function agyAcpUiExtension(pi: ExtensionAPI): void {
 				promptStartMs = Date.now();
 				const promptResult = await binding.client.prompt(binding.state.sessionId, promptBlocks, options?.signal);
 
-				const u = promptResult?.usage;
-				if (u) {
-					const input = typeof u.inputTokens === "number" ? u.inputTokens : 0;
-					const output = typeof u.outputTokens === "number" ? u.outputTokens : 0;
-					const cacheRead = typeof u.cachedReadTokens === "number" ? u.cachedReadTokens : 0;
-					const cacheWrite = typeof u.cachedWriteTokens === "number" ? u.cachedWriteTokens : 0;
-					const thought = typeof u.thoughtTokens === "number" ? u.thoughtTokens : 0;
-					reportedThoughtTokens = thought;
-					const total = latestContextUsed ?? (typeof u.totalTokens === "number" ? u.totalTokens : input + output + cacheRead + cacheWrite);
-					writer.message.usage = {
-						input,
-						output,
-						cacheRead,
-						cacheWrite,
-						...(thought > 0 ? { reasoning: thought } : {}),
-						totalTokens: total,
-						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-					};
-					const pricingModel = hasNonZeroCost(model.cost) ? model : { ...model, cost: resolveModelCost(model.id) };
-					calculateCost(pricingModel, writer.message.usage);
-				}
+				const { usage, thoughtTokens } = buildUsageFromPromptResult(model, promptResult?.usage, latestContextUsed);
+				writer.message.usage = usage;
+				reportedThoughtTokens = thoughtTokens;
 
 				const stopReason = promptResult?.stopReason;
 				if (stopReason === "cancelled") {
 					throw abortError();
 				}
 
-				// Enqueue Magpie usage report before signalling stream completion so
-				// short-lived callers (`pi -p`) see the pending request during session_shutdown.
 				reportTurnOnce(200);
 				writer.done(stopReason === "max_tokens" || stopReason === "max_turn_requests" ? "length" : "stop");
-
-				// Record synced dialogue (including the assistant message we just completed).
-				const afterDialogue: Message[] = [...dialogue, writer.message];
-				binding.syncedCount = afterDialogue.length;
-				binding.syncedFingerprint = fingerprintMessages(afterDialogue);
-				binding.lastUsedAt = Date.now();
-
-				if (piSessionId && persistOnDisk) {
-					try {
-						upsertSavedSession(piSessionId, {
-							acpSessionId: binding.state.sessionId,
-							cwd: binding.cwd,
-							modelId: binding.modelId,
-							syncedCount: binding.syncedCount,
-							syncedFingerprint: binding.syncedFingerprint,
-							updatedAt: Date.now(),
-						});
-					} catch {
-						// Best-effort persistence: never fail a completed turn on lock contention.
-					}
-				}
+				persistSyncedState(binding, piSessionId, persistOnDisk, dialogue, writer.message);
 			} catch (err) {
 				const aborted = options?.signal?.aborted === true || isAbortError(err);
 				reportTurnOnce(aborted ? 499 : 500, err instanceof Error ? err.message : String(err));
@@ -1605,6 +1856,219 @@ export default function agyAcpUiExtension(pi: ExtensionAPI): void {
 						removeAgyCliConversation(sid);
 					}
 				}
+			}
+		})();
+
+		return writer.stream;
+	}
+
+	function runTurn(
+		model: Model<typeof API_ID>,
+		context: TranscriptContext,
+		options?: SimpleStreamOptions,
+	): AssistantMessageEventStream {
+		if (config.toolActivity !== "native") {
+			return runLegacyTurn(model, context, options);
+		}
+
+		const writer = new PiStreamWriter(model);
+		const persistent = Boolean(options?.sessionId) && options?.cacheRetention !== "none";
+		const piSessionId = persistent ? options?.sessionId : undefined;
+		const sessionManager = activeCtx?.sessionManager;
+		const persistOnDisk = Boolean(piSessionId) && (sessionManager ? Boolean(sessionManager.getSessionFile()) : true);
+		const existingKey = piSessionId ? `sid:${piSessionId}` : latestEphemeralKey;
+		const existingBinding = existingKey
+			? (piSessionId ? warmBindings.get(existingKey) : ephemeralBindings.get(existingKey))
+			: undefined;
+		const cwd = activeCtx?.cwd || process.cwd();
+		const dialogue = dialogueMessages(context.messages);
+		const appendSystemPrompt = config.systemPromptForward ? extractAllowedSystemPrompt(context.messages) : undefined;
+
+		void (async () => {
+			let binding: WarmBinding | undefined;
+			let activeTurn: ActiveTurnBridge | undefined;
+			let ephemeralCreated = false;
+			let key = existingKey ?? (piSessionId ? `sid:${piSessionId}` : `ephemeral:${Date.now()}:${Math.random().toString(36).slice(2)}`);
+			const turnEnteredMs = Date.now();
+
+			try {
+				if (options?.signal?.aborted) throw abortError();
+				writer.start();
+
+				// Continue reading the same in-flight ACP prompt across Pi toolUse sub-turns.
+				if (existingBinding?.activeTurn) {
+					const runningTurn = existingBinding.activeTurn;
+					if (!hasTrailingNewUserMessage(dialogue, runningTurn.lastSeenDialogueLength)) {
+						runningTurn.lastSeenDialogueLength = dialogue.length;
+						await pumpNativeSubturn(
+							existingBinding,
+							runningTurn,
+							writer,
+							model,
+							dialogue,
+							piSessionId,
+							persistOnDisk,
+							!piSessionId,
+							options,
+						);
+						return;
+					}
+					// Steering message arrived mid-turn: cancel the old prompt and wait for cleanup before starting the new turn.
+					runningTurn.abort(abortError());
+					await finalizeNativeTurn(existingBinding, runningTurn, !piSessionId);
+				}
+
+				syncMirrorTools(pi, model.provider, true);
+				if (!piSessionId) {
+					key = `ephemeral:${Date.now()}:${Math.random().toString(36).slice(2)}`;
+				}
+				binding = await getOrCreateBinding(
+					key,
+					piSessionId,
+					persistOnDisk,
+					cwd,
+					dialogue,
+					options?.signal,
+					appendSystemPrompt,
+				);
+				ephemeralCreated = !piSessionId;
+				if (ephemeralCreated) {
+					ephemeralBindings.set(key, binding);
+					latestEphemeralKey = key;
+				}
+				binding.busy = true;
+
+				await syncSessionSettings(binding, model, options?.reasoning, options?.signal);
+				const promptBlocks = buildPromptBlocks(dialogue, binding.syncedCount);
+
+				const turnBridge = new ActiveTurnBridge({
+					sessionId: binding.state.sessionId,
+					turnStartMs: turnEnteredMs,
+					initialDialogueLength: dialogue.length,
+					registry: toolRegistry,
+					callbacks: {
+						onUpdateSteps: (status, input) => {
+							planWidget.updateFromToolCall(status, input, activeCtx);
+						},
+					},
+					onCancelAgy: () => {
+						if (binding?.client.alive) {
+							binding.client.cancel(binding.state.sessionId);
+						}
+					},
+				});
+				activeTurn = turnBridge;
+				binding.activeTurn = turnBridge;
+
+				binding.client.setHandlers({
+					onSessionUpdate: (sid, update) => {
+						if (sid !== binding?.state.sessionId) return;
+						const kind = String(update.sessionUpdate ?? "");
+						if (kind === "config_option_update" && Array.isArray(update.configOptions)) {
+							binding.state.configOptions = update.configOptions as AcpConfigOption[];
+							return;
+						}
+						if (kind === "agent_message_chunk") {
+							const content = update.content as { type?: string; text?: string } | undefined;
+							if (content?.type === "text" && content.text) {
+								turnBridge.pushText(content.text);
+							}
+							return;
+						}
+						if (kind === "agent_thought_chunk") {
+							const content = update.content as { type?: string; text?: string } | undefined;
+							if (content?.type === "text" && content.text) {
+								turnBridge.pushThinking(content.text);
+							}
+							return;
+						}
+						if (kind === "usage_update") {
+							const used = typeof update.used === "number" ? update.used : undefined;
+							if (used !== undefined && used > 0) {
+								turnBridge.latestContextUsed = used;
+							}
+							return;
+						}
+						if (kind === "plan") {
+							if (turnBridge.firstContentAtMs === undefined) turnBridge.firstContentAtMs = Date.now();
+							planWidget.updateFromPlan(update, activeCtx);
+							return;
+						}
+						if (kind === "tool_call" || kind === "tool_call_update") {
+							turnBridge.handleToolUpdate(update);
+						}
+					},
+					onPermissionRequest: (params) => handlePermission(params),
+					onElicitationRequest: (params) => handleElicitation(params),
+				});
+
+				turnBridge.promptStartMs = Date.now();
+				const promptTask = binding.client
+					.prompt(binding.state.sessionId, promptBlocks, turnBridge.promptAbortController.signal)
+					.then((promptResult) => {
+						const { usage, thoughtTokens } = buildUsageFromPromptResult(
+							model,
+							promptResult?.usage,
+							turnBridge.latestContextUsed,
+						);
+						turnBridge.completePrompt(promptResult?.stopReason ?? "end_turn", usage, thoughtTokens);
+					})
+					.catch((err) => {
+						const aborted =
+							turnBridge.isAborted ||
+							options?.signal?.aborted === true ||
+							isAbortError(err);
+						turnBridge.failPrompt(err, aborted);
+					});
+				turnBridge.cleanupPromise = promptTask;
+
+				await pumpNativeSubturn(
+					binding,
+					turnBridge,
+					writer,
+					model,
+					dialogue,
+					piSessionId,
+					persistOnDisk,
+					ephemeralCreated,
+					options,
+				);
+			} catch (err) {
+				const aborted = options?.signal?.aborted === true || isAbortError(err);
+				const usage = activeTurn?.finalUsage ?? emptyUsage();
+				if (!activeTurn?.usageReported) {
+					if (activeTurn) activeTurn.usageReported = true;
+					reportMagpieTurn({
+						turnStartMs: activeTurn?.promptStartMs ?? turnEnteredMs,
+						firstContentAtMs: activeTurn?.firstContentAtMs,
+						firstTextAtMs: activeTurn?.firstTextAtMs,
+						modelId: model.id,
+						effort: model.reasoning ? binding?.effort ?? options?.reasoning : undefined,
+						sessionId: persistOnDisk ? piSessionId : undefined,
+						usage,
+						thoughtTokens: activeTurn?.reportedThoughtTokens ?? 0,
+						status: aborted ? 499 : 500,
+						errorMessage: err instanceof Error ? err.message : String(err),
+					});
+				}
+				if (activeTurn && binding) {
+					activeTurn.abort(err instanceof Error ? err : new Error(String(err)));
+					await finalizeNativeTurn(binding, activeTurn, ephemeralCreated);
+				} else {
+					planWidget.clear(activeCtx);
+					if (binding && !binding.client.alive) warmBindings.delete(key);
+					if (binding) {
+						binding.busy = false;
+						if (ephemeralCreated) {
+							ephemeralBindings.delete(key);
+							if (latestEphemeralKey === key) latestEphemeralKey = undefined;
+							const sid = binding.state.sessionId;
+							await binding.client.close();
+							removeAgyCliConversation(sid);
+						}
+					}
+				}
+				writer.fail(err, aborted);
 			}
 		})();
 
@@ -1673,12 +2137,22 @@ export default function agyAcpUiExtension(pi: ExtensionAPI): void {
 	};
 
 	pi.registerProvider(provider);
+	registerMirrorTools(pi, toolRegistry);
 
 	pi.on("session_start", (_event, ctx) => {
 		activeCtx = ctx;
+		syncMirrorTools(pi, ctx.model?.provider, config.toolActivity === "native");
+	});
+	pi.on("model_select", (event, ctx) => {
+		activeCtx = ctx;
+		syncMirrorTools(pi, event.model?.provider, config.toolActivity === "native");
+		if (event.model?.provider !== PROVIDER_ID) {
+			planWidget.clear(ctx);
+		}
 	});
 	pi.on("before_agent_start", (_event, ctx) => {
 		activeCtx = ctx;
+		syncMirrorTools(pi, ctx.model?.provider, config.toolActivity === "native");
 	});
 	pi.on("turn_start", (_event, ctx) => {
 		activeCtx = ctx;
@@ -1687,7 +2161,11 @@ export default function agyAcpUiExtension(pi: ExtensionAPI): void {
 		for (const binding of warmBindings.values()) {
 			binding.client.forceKillSync();
 		}
+		for (const binding of ephemeralBindings.values()) {
+			binding.client.forceKillSync();
+		}
 		warmBindings.clear();
+		ephemeralBindings.clear();
 	};
 	process.once("exit", onProcessExit);
 
@@ -1697,8 +2175,18 @@ export default function agyAcpUiExtension(pi: ExtensionAPI): void {
 			clearInterval(idleTimer);
 			idleTimer = undefined;
 		}
-		const bindings = [...warmBindings.values()];
+		planWidget.clear(activeCtx);
+		const bindings = [...warmBindings.values(), ...ephemeralBindings.values()];
 		warmBindings.clear();
+		ephemeralBindings.clear();
+		latestEphemeralKey = undefined;
+		for (const b of bindings) {
+			if (b.activeTurn) {
+				b.activeTurn.abort(abortError());
+				b.activeTurn.dispose();
+				b.activeTurn = undefined;
+			}
+		}
 		await Promise.allSettled([
 			magpieReporter.flush(1_500),
 			...bindings.map(async (b) => {
@@ -1719,7 +2207,8 @@ export default function agyAcpUiExtension(pi: ExtensionAPI): void {
 				{ value: "quota", label: "quota", description: "Alias for usage" },
 				{ value: "credits", label: "credits", description: "Query remaining G1 AI credits" },
 				{ value: "mode", label: "mode", description: "Set ACP approval mode (yolo|accept-edits|default|plan)" },
-				{ value: "tool-activity", label: "tool-activity", description: "Set tool display verbosity (compact|full|off)" },
+				{ value: "tool-activity", label: "tool-activity", description: "Set tool display mode (native|compact|full|off)" },
+				{ value: "system-prompt", label: "system-prompt", description: "Toggle allowlisted host prompt forwarding (on|off|status)" },
 				{ value: "magpie", label: "magpie", description: "Configure local Magpie usage reporting (on|off|status|url)" },
 				{ value: "refresh", label: "refresh", description: "Refresh models from local agy acp" },
 			];
@@ -1746,11 +2235,21 @@ export default function agyAcpUiExtension(pi: ExtensionAPI): void {
 			}
 			if (first === "tool-activity") {
 				const levels = [
-					{ value: "tool-activity compact", label: "compact", description: "Show tool titles and plan summaries" },
-					{ value: "tool-activity full", label: "full", description: "Include detailed tool updates" },
+					{ value: "tool-activity native", label: "native", description: "Native Pi tool cards & plan widget (default)" },
+					{ value: "tool-activity compact", label: "compact", description: "Legacy: tool titles and plan summaries in thinking" },
+					{ value: "tool-activity full", label: "full", description: "Legacy: include detailed tool updates in thinking" },
 					{ value: "tool-activity off", label: "off", description: "Hide tool activity lines" },
 				];
 				const matched = levels.filter((l) => l.label.startsWith(secondPrefix));
+				return matched.length > 0 ? matched : null;
+			}
+			if (first === "system-prompt") {
+				const opts = [
+					{ value: "system-prompt status", label: "status", description: "Show host prompt forwarding status" },
+					{ value: "system-prompt on", label: "on", description: "Forward allowlisted paseo_system_prompt on session/new (default)" },
+					{ value: "system-prompt off", label: "off", description: "Do not forward host system prompt sections" },
+				];
+				const matched = opts.filter((o) => o.label.startsWith(secondPrefix));
 				return matched.length > 0 ? matched : null;
 			}
 			if (first === "magpie") {
@@ -1863,8 +2362,9 @@ export default function agyAcpUiExtension(pi: ExtensionAPI): void {
 				const requested = parts[1];
 				if (!requested) {
 					const choice = await ctx.ui.select("Antigravity tool activity display", [
-						"compact — show tool call titles & plans (default)",
-						"full — include tool call update details",
+						"native — native Pi tool cards & plan widget (default)",
+						"compact — legacy tool call titles & plans in thinking",
+						"full — legacy tool call update details in thinking",
 						"off — hide tool activity lines",
 					]);
 					if (!choice) return;
@@ -1872,17 +2372,43 @@ export default function agyAcpUiExtension(pi: ExtensionAPI): void {
 					if (isToolActivityMode(picked)) {
 						config = { ...config, toolActivity: picked };
 						saveConfig(config);
+						syncMirrorTools(pi, ctx.model?.provider, config.toolActivity === "native");
+						if (picked !== "native") planWidget.clear(ctx);
 						ctx.ui.notify(`Antigravity tool activity display: ${picked}`, "info");
 					}
 					return;
 				}
 				if (!isToolActivityMode(requested)) {
-					ctx.ui.notify("Usage: /agy tool-activity [compact|full|off]", "warning");
+					ctx.ui.notify("Usage: /agy tool-activity [native|compact|full|off]", "warning");
 					return;
 				}
 				config = { ...config, toolActivity: requested };
 				saveConfig(config);
+				syncMirrorTools(pi, ctx.model?.provider, config.toolActivity === "native");
+				if (requested !== "native") planWidget.clear(ctx);
 				ctx.ui.notify(`Antigravity tool activity display: ${requested}`, "info");
+				return;
+			}
+
+			if (sub === "system-prompt") {
+				const action = (parts[1] ?? "status").toLowerCase();
+				if (action === "on" || action === "off") {
+					config = { ...config, systemPromptForward: action === "on" };
+					saveConfig(config);
+					ctx.ui.notify(
+						`Host systemPrompt.append forwarding (session/new only): ${action}`,
+						"info",
+					);
+					return;
+				}
+				if (action !== "status") {
+					ctx.ui.notify("Usage: /agy system-prompt [status|on|off]", "warning");
+					return;
+				}
+				ctx.ui.notify(
+					`Host systemPrompt.append forwarding: ${config.systemPromptForward ? "on" : "off"} (allowlist: paseo_system_prompt; applies to new ACP sessions only)`,
+					"info",
+				);
 				return;
 			}
 
@@ -1958,11 +2484,11 @@ export default function agyAcpUiExtension(pi: ExtensionAPI): void {
 				`Antigravity CLI (ACP UI) v${EXTENSION_VERSION}`,
 				`Account: ${formatAccountSummary(account)}`,
 				`Binary: ${agy ?? "not found"}`,
-				`Mode: ${config.mode} | Tool activity: ${config.toolActivity}`,
+				`Mode: ${config.mode} | Tool activity: ${config.toolActivity} | Host prompt: ${config.systemPromptForward ? "on" : "off"}`,
 				`Magpie usage: ${effectiveMagpie.enabled ? `on (${effectiveMagpie.baseUrl})` : "off"}`,
 				`Warm sessions: ${warmBindings.size}`,
 				`Models (${models.length}): ${models.map((m) => m.id).join(", ")}`,
-				"Commands: /agy [status|account|usage|quota|credits|mode|tool-activity|magpie|refresh]",
+				"Commands: /agy [status|account|usage|quota|credits|mode|tool-activity|system-prompt|magpie|refresh]",
 			];
 			ctx.ui.notify(lines.join("\n"), "info");
 		},
