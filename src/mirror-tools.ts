@@ -9,6 +9,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Box, Text } from "@earendil-works/pi-tui";
 import { Type, type Static } from "typebox";
+import type { PaseoToolExecutor } from "./paseo-mcp-bridge.js";
 import {
 	BUILTIN_WRAPPED_TOOL_NAMES,
 	EXTRA_MIRROR_TOOL_NAMES,
@@ -17,6 +18,8 @@ import {
 	type MirrorToolDetails,
 	type MirrorToolRegistry,
 } from "./tool-bridge.js";
+
+export type McpExecutorAttacher = (executor: PaseoToolExecutor) => () => void;
 
 const ExtraMirrorParamsSchema = Type.Object(
 	{
@@ -94,6 +97,7 @@ function formatExtraCallHeader(name: ExtraMirrorToolName, args: ExtraMirrorParam
 function createExtraMirrorToolDefinition(
 	name: ExtraMirrorToolName,
 	registry: MirrorToolRegistry,
+	attachMcpExecutor?: McpExecutorAttacher,
 ): ToolDefinition<typeof ExtraMirrorParamsSchema, MirrorToolDetails> {
 	const readOnly = name === "agy_search";
 	return {
@@ -111,7 +115,7 @@ function createExtraMirrorToolDefinition(
 			openWorldHint: true,
 		},
 		prepareArguments: normalizeExtraMirrorArgs,
-		async execute(toolCallId, params, signal, onUpdate): Promise<AgentToolResult<MirrorToolDetails>> {
+		async execute(toolCallId, params, signal, onUpdate, ctx): Promise<AgentToolResult<MirrorToolDetails>> {
 			const targetId = params.toolCallId || toolCallId;
 			const owner = registry.lookup(targetId);
 			if (!owner) {
@@ -126,7 +130,17 @@ function createExtraMirrorToolDefinition(
 					},
 				};
 			}
-			return (await owner.waitForToolResult(targetId, signal, onUpdate)) as AgentToolResult<MirrorToolDetails>;
+			const releaseMcp =
+				name === "agy_tool" && attachMcpExecutor && typeof ctx?.executeTool === "function"
+					? attachMcpExecutor((toolName, args, callSignal) =>
+							ctx.executeTool(toolName, args, { signal: callSignal ?? signal }),
+						)
+					: undefined;
+			try {
+				return (await owner.waitForToolResult(targetId, signal, onUpdate)) as AgentToolResult<MirrorToolDetails>;
+			} finally {
+				releaseMcp?.();
+			}
 		},
 		renderCall(args, theme, context) {
 			const comp = (context.lastComponent as Text | undefined) ?? new Text("", 0, 0);
@@ -396,10 +410,14 @@ function registerWrappedBuiltinTools(pi: ExtensionAPI, registry: MirrorToolRegis
 	}
 }
 
-export function registerMirrorTools(pi: ExtensionAPI, registry: MirrorToolRegistry): void {
+export function registerMirrorTools(
+	pi: ExtensionAPI,
+	registry: MirrorToolRegistry,
+	attachMcpExecutor?: McpExecutorAttacher,
+): void {
 	registerWrappedBuiltinTools(pi, registry);
 	for (const name of EXTRA_MIRROR_TOOL_NAMES) {
-		pi.registerTool(createExtraMirrorToolDefinition(name, registry));
+		pi.registerTool(createExtraMirrorToolDefinition(name, registry, attachMcpExecutor));
 	}
 }
 

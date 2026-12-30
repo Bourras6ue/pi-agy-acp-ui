@@ -40,9 +40,16 @@ export function extractTaggedSectionFromText(text: string, sectionName: string):
 	return lastMatch;
 }
 
+export type HostPromptSource = "sections" | "flattened-tag" | "none";
+
+export interface ExtractedHostPrompt {
+	prompt?: string;
+	source: HostPromptSource;
+}
+
 /**
  * Replay Pi transcript system messages in order and extract only allowlisted
- * host section entries.
+ * host section entries along with how the prompt was discovered.
  *
  * 1. Structured `message.sections` is authoritative when present (string sets,
  *    `null` deletes, matching Pi's `SystemMessage.sections` contract).
@@ -51,13 +58,13 @@ export function extractTaggedSectionFromText(text: string, sectionName: string):
  *    and strips `message.sections`. In that case, extract only exact allowlisted
  *    `<sectionName>...</sectionName>` blocks from `message.content`.
  */
-export function extractAllowedSystemPrompt(
+export function extractAllowedSystemPromptDetailed(
 	messages: readonly Message[],
 	allowedSections: readonly string[] = DEFAULT_ALLOWED_SYSTEM_SECTIONS,
-): string | undefined {
-	if (allowedSections.length === 0) return undefined;
+): ExtractedHostPrompt {
+	if (allowedSections.length === 0) return { source: "none" };
 	const allowSet = new Set(allowedSections);
-	const resolved = new Map<string, string>();
+	const resolved = new Map<string, { value: string; source: Exclude<HostPromptSource, "none"> }>();
 
 	for (const message of messages) {
 		if (message.role !== "system") continue;
@@ -70,7 +77,7 @@ export function extractAllowedSystemPrompt(
 				} else if (typeof value === "string") {
 					const trimmed = value.trim();
 					if (trimmed) {
-						resolved.set(key, trimmed);
+						resolved.set(key, { value: trimmed, source: "sections" });
 					} else {
 						resolved.delete(key);
 					}
@@ -85,18 +92,29 @@ export function extractAllowedSystemPrompt(
 		for (const key of allowedSections) {
 			const tagged = extractTaggedSectionFromText(flatText, key);
 			if (tagged) {
-				resolved.set(key, tagged);
+				resolved.set(key, { value: tagged, source: "flattened-tag" });
 			}
 		}
 	}
 
 	const ordered: string[] = [];
+	let source: HostPromptSource = "none";
 	for (const key of allowedSections) {
-		const value = resolved.get(key);
-		if (value) ordered.push(value);
+		const entry = resolved.get(key);
+		if (entry) {
+			ordered.push(entry.value);
+			source = entry.source === "flattened-tag" && source !== "sections" ? "flattened-tag" : "sections";
+		}
 	}
-	if (ordered.length === 0) return undefined;
-	return ordered.join("\n\n");
+	if (ordered.length === 0) return { source: "none" };
+	return { prompt: ordered.join("\n\n"), source };
+}
+
+export function extractAllowedSystemPrompt(
+	messages: readonly Message[],
+	allowedSections: readonly string[] = DEFAULT_ALLOWED_SYSTEM_SECTIONS,
+): string | undefined {
+	return extractAllowedSystemPromptDetailed(messages, allowedSections).prompt;
 }
 
 /**

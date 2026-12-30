@@ -45,9 +45,20 @@ import { buildTurnUsage, emptyUsage, type TurnUsageSplitPolicy } from "./usage.j
 import { MirrorToolActivator, registerMirrorTools } from "./mirror-tools.js";
 import { PlanWidgetController } from "./plan-widget.js";
 import {
+	isDefaultEffortSetting,
+	resolveDesiredEffort,
+	type DefaultEffortSetting,
+	type Effort,
+} from "./effort.js";
+import {
+	PaseoMcpBridge,
+	type AcpHttpMcpServerConfig,
+} from "./paseo-mcp-bridge.js";
+import {
 	buildSessionNewMeta,
-	extractAllowedSystemPrompt,
+	extractAllowedSystemPromptDetailed,
 	supportsSystemPromptAppend,
+	type HostPromptSource,
 } from "./system-prompt.js";
 import {
 	ActiveTurnBridge,
@@ -67,12 +78,13 @@ const MAX_WARM_SESSIONS = 4;
 
 type AgyMode = "yolo" | "accept-edits" | "default" | "plan";
 type ToolActivityMode = "native" | "compact" | "full" | "off";
-type Effort = "low" | "medium" | "high" | "xhigh" | "max";
 
 interface AgyUiConfig {
 	mode: AgyMode;
+	defaultEffort: DefaultEffortSetting;
 	toolActivity: ToolActivityMode;
 	systemPromptForward: boolean;
+	paseoMcp: boolean;
 	magpieUsage: boolean;
 	magpieUrl: string;
 }
@@ -219,16 +231,20 @@ function loadConfig(): AgyUiConfig {
 		const raw = JSON.parse(fs.readFileSync(resolveConfigPath(), "utf8")) as Partial<AgyUiConfig>;
 		return {
 			mode: isAgyMode(raw.mode) ? raw.mode : "yolo",
+			defaultEffort: isDefaultEffortSetting(raw.defaultEffort) ? raw.defaultEffort : "auto",
 			toolActivity: isToolActivityMode(raw.toolActivity) ? raw.toolActivity : "native",
 			systemPromptForward: typeof raw.systemPromptForward === "boolean" ? raw.systemPromptForward : true,
+			paseoMcp: typeof raw.paseoMcp === "boolean" ? raw.paseoMcp : true,
 			magpieUsage: typeof raw.magpieUsage === "boolean" ? raw.magpieUsage : true,
 			magpieUrl: normalizeMagpieBaseUrl(raw.magpieUrl),
 		};
 	} catch {
 		return {
 			mode: "yolo",
+			defaultEffort: "auto",
 			toolActivity: "native",
 			systemPromptForward: true,
+			paseoMcp: true,
 			magpieUsage: true,
 			magpieUrl: DEFAULT_MAGPIE_URL,
 		};
@@ -491,36 +507,6 @@ function restorePersistedModels(stored: readonly unknown[]): Model<typeof API_ID
 	return result;
 }
 
-function resolveDesiredEffort(
-	model: Model<typeof API_ID>,
-	reasoning: ThinkingLevel | undefined,
-	advertisedLevels?: readonly string[],
-): string | undefined {
-	if (!model.reasoning) return undefined;
-	const allowed = advertisedLevels && advertisedLevels.length > 0
-		? new Set(advertisedLevels)
-		: new Set(
-				Object.values(model.thinkingLevelMap ?? {}).filter((v): v is string => typeof v === "string" && v.length > 0),
-			);
-	if (allowed.size === 0) return undefined;
-
-	const preference: Effort[] =
-		reasoning === "minimal" || reasoning === "low"
-			? ["low", "medium", "high"]
-			: reasoning === "max"
-				? ["max", "xhigh", "high", "medium", "low"]
-				: reasoning === "xhigh"
-					? ["xhigh", "high", "medium", "low"]
-					: reasoning === "high"
-						? ["high", "medium", "low"]
-						: ["medium", "high", "low"];
-
-	for (const level of preference) {
-		if (allowed.has(level)) return level;
-	}
-	return [...allowed][0];
-}
-
 class PiStreamWriter {
 	readonly stream: AssistantMessageEventStream;
 	readonly message: AssistantMessage;
@@ -733,26 +719,41 @@ class AgyAcpClient {
 		return result;
 	}
 
-	async newSession(cwd: string, signal?: AbortSignal, meta?: Record<string, unknown>): Promise<AcpSessionState> {
-		const params: Record<string, unknown> = { cwd, mcpServers: [] };
+	async newSession(
+		cwd: string,
+		signal?: AbortSignal,
+		meta?: Record<string, unknown>,
+		mcpServers: readonly AcpHttpMcpServerConfig[] = [],
+	): Promise<AcpSessionState> {
+		const params: Record<string, unknown> = { cwd, mcpServers };
 		if (meta) params._meta = meta;
 		return (await this.request("session/new", params, DEFAULT_OP_TIMEOUT_MS, signal)) as AcpSessionState;
 	}
 
-	async resumeSession(sessionId: string, cwd: string, signal?: AbortSignal): Promise<AcpSessionState> {
+	async resumeSession(
+		sessionId: string,
+		cwd: string,
+		signal?: AbortSignal,
+		mcpServers: readonly AcpHttpMcpServerConfig[] = [],
+	): Promise<AcpSessionState> {
 		const res = (await this.request(
 			"session/resume",
-			{ sessionId, cwd, mcpServers: [] },
+			{ sessionId, cwd, mcpServers },
 			DEFAULT_OP_TIMEOUT_MS,
 			signal,
 		)) as Partial<AcpSessionState>;
 		return { sessionId, ...res };
 	}
 
-	async loadSession(sessionId: string, cwd: string, signal?: AbortSignal): Promise<AcpSessionState> {
+	async loadSession(
+		sessionId: string,
+		cwd: string,
+		signal?: AbortSignal,
+		mcpServers: readonly AcpHttpMcpServerConfig[] = [],
+	): Promise<AcpSessionState> {
 		const res = (await this.request(
 			"session/load",
-			{ sessionId, cwd, mcpServers: [] },
+			{ sessionId, cwd, mcpServers },
 			DEFAULT_OP_TIMEOUT_MS,
 			signal,
 		)) as Partial<AcpSessionState>;
@@ -977,6 +978,7 @@ interface WarmBinding {
 	piSessionId?: string;
 	persistOnDisk: boolean;
 	skipPermissions: boolean;
+	hasMcpBridge: boolean;
 	cwd: string;
 	client: AgyAcpClient;
 	state: AcpSessionState;
@@ -1173,6 +1175,21 @@ export default function agyAcpUiExtension(pi: ExtensionAPI): void {
 	const mirrorActivator = new MirrorToolActivator();
 	const planWidget = new PlanWidgetController();
 	const magpieReporter = new MagpieUsageReporter();
+	const paseoMcpBridge = new PaseoMcpBridge({
+		getTools: () => (typeof pi.getAllTools === "function" ? pi.getAllTools() : []),
+	});
+	let lastHostPromptStatus: {
+		enabled: boolean;
+		supported?: boolean;
+		source: HostPromptSource;
+		forwarded: boolean;
+		bytes: number;
+	} = {
+		enabled: config.systemPromptForward,
+		source: "none",
+		forwarded: false,
+		bytes: 0,
+	};
 	let latestEphemeralKey: string | undefined;
 	let idleTimer: ReturnType<typeof setInterval> | undefined;
 	let cachedTier: AgyTierInfo | undefined;
@@ -1484,7 +1501,7 @@ export default function agyAcpUiExtension(pi: ExtensionAPI): void {
 		const thoughtSelector = findSelector(binding.state, "thought_level");
 		if (model.reasoning && thoughtSelector) {
 			const advertisedLevels = selectorOptions(thoughtSelector).map((o) => o.value);
-			const desiredEffort = resolveDesiredEffort(model, reasoning, advertisedLevels);
+			const desiredEffort = resolveDesiredEffort(model, reasoning, advertisedLevels, config.defaultEffort);
 			if (desiredEffort && thoughtSelector.currentValue !== desiredEffort) {
 				const res = await binding.client.setConfigOption(binding.state.sessionId, thoughtSelector.id, desiredEffort, signal);
 				if (res.configOptions) binding.state.configOptions = res.configOptions;
@@ -1500,9 +1517,12 @@ export default function agyAcpUiExtension(pi: ExtensionAPI): void {
 		cwd: string,
 		dialogue: readonly Message[],
 		signal?: AbortSignal,
-		appendSystemPrompt?: string,
+		hostPrompt?: { prompt?: string; source: HostPromptSource },
 	): Promise<WarmBinding> {
 		const wantSkipPermissions = config.mode === "yolo";
+		const hasPaseoTools = paseoMcpBridge.availableToolNames().length > 0;
+		const wantPaseoMcp = config.paseoMcp && config.toolActivity === "native" && hasPaseoTools;
+		const appendSystemPrompt = hostPrompt?.prompt;
 		let resumeAfterRestart: { acpSessionId: string; syncedCount: number; syncedFingerprint: string } | undefined;
 
 		const existing = warmBindings.get(key);
@@ -1511,21 +1531,24 @@ export default function agyAcpUiExtension(pi: ExtensionAPI): void {
 			const prefixValid =
 				dialogue.length > existing.syncedCount &&
 				fingerprintMessages(dialogue.slice(0, existing.syncedCount)) === existing.syncedFingerprint;
-			if (prefixValid && existing.skipPermissions === wantSkipPermissions) {
+			if (
+				prefixValid &&
+				existing.skipPermissions === wantSkipPermissions &&
+				existing.hasMcpBridge === wantPaseoMcp
+			) {
 				existing.persistOnDisk = existing.persistOnDisk || persistOnDisk;
 				existing.lastUsedAt = Date.now();
 				return existing;
 			}
 			if (prefixValid && existing.syncedCount > 0) {
-				// Mode toggled between `yolo` and interactive permission mode:
-				// restart `agy acp` with the updated flag and resume the same ACP session seamlessly.
+				// Mode or Paseo MCP bridge toggled: restart `agy acp` and resume the same ACP session seamlessly.
 				resumeAfterRestart = {
 					acpSessionId: existing.state.sessionId,
 					syncedCount: existing.syncedCount,
 					syncedFingerprint: existing.syncedFingerprint,
 				};
 			}
-			// History diverged or launch flag changed: close old process before creating replacement.
+			// History diverged or launch config changed: close old process before creating replacement.
 			warmBindings.delete(key);
 			await existing.client.close();
 		} else if (existing) {
@@ -1538,6 +1561,10 @@ export default function agyAcpUiExtension(pi: ExtensionAPI): void {
 		if (!agy) {
 			throw new Error("Antigravity CLI (`agy`) not found. Install `agy` or set AGY_PATH.");
 		}
+
+		const mcpConfig = wantPaseoMcp ? await paseoMcpBridge.ensureStarted() : undefined;
+		const mcpServers = mcpConfig ? [mcpConfig] : [];
+		const hasMcpBridge = Boolean(mcpConfig);
 
 		const client = new AgyAcpClient(agy, cwd, { dangerouslySkipPermissions: wantSkipPermissions });
 		try {
@@ -1557,12 +1584,12 @@ export default function agyAcpUiExtension(pi: ExtensionAPI): void {
 
 			const tryResume = async (candidate: { acpSessionId: string; syncedCount: number; syncedFingerprint: string }) => {
 				try {
-					state = await client.resumeSession(candidate.acpSessionId, cwd, signal);
+					state = await client.resumeSession(candidate.acpSessionId, cwd, signal, mcpServers);
 					syncedCount = candidate.syncedCount;
 					syncedFingerprint = candidate.syncedFingerprint;
 				} catch {
 					try {
-						state = await client.loadSession(candidate.acpSessionId, cwd, signal);
+						state = await client.loadSession(candidate.acpSessionId, cwd, signal, mcpServers);
 						syncedCount = candidate.syncedCount;
 						syncedFingerprint = candidate.syncedFingerprint;
 					} catch {
@@ -1590,8 +1617,17 @@ export default function agyAcpUiExtension(pi: ExtensionAPI): void {
 			}
 
 			// Never send `_meta.antigravity.systemPrompt.append` on resume/load: `agy` stacks duplicates.
-			const newSessionMeta = buildSessionNewMeta(appendSystemPrompt, client.canAppendSystemPrompt);
-			state ??= await client.newSession(cwd, signal, newSessionMeta);
+			if (!state) {
+				const newSessionMeta = buildSessionNewMeta(appendSystemPrompt, client.canAppendSystemPrompt);
+				lastHostPromptStatus = {
+					enabled: config.systemPromptForward,
+					supported: client.canAppendSystemPrompt,
+					source: hostPrompt?.source ?? "none",
+					forwarded: Boolean(newSessionMeta),
+					bytes: newSessionMeta && appendSystemPrompt ? Buffer.byteLength(appendSystemPrompt, "utf8") : 0,
+				};
+				state = await client.newSession(cwd, signal, newSessionMeta, mcpServers);
+			}
 			recordTierFromState(state);
 			if (notifiedConfigOptions && notifiedConfigOptions.length > 0) {
 				state.configOptions = notifiedConfigOptions;
@@ -1602,6 +1638,7 @@ export default function agyAcpUiExtension(pi: ExtensionAPI): void {
 				piSessionId,
 				persistOnDisk,
 				skipPermissions: wantSkipPermissions,
+				hasMcpBridge,
 				cwd,
 				client,
 				state,
@@ -1913,7 +1950,9 @@ export default function agyAcpUiExtension(pi: ExtensionAPI): void {
 		const key = piSessionId ? `sid:${piSessionId}` : `ephemeral:${Date.now()}:${Math.random().toString(36).slice(2)}`;
 		const cwd = activeCtx?.cwd || process.cwd();
 		const dialogue = dialogueMessages(context.messages);
-		const appendSystemPrompt = config.systemPromptForward ? extractAllowedSystemPrompt(context.messages) : undefined;
+		const hostPrompt = config.systemPromptForward
+			? extractAllowedSystemPromptDetailed(context.messages)
+			: { source: "none" as const };
 
 		void (async () => {
 			let binding: WarmBinding | undefined;
@@ -1954,7 +1993,7 @@ export default function agyAcpUiExtension(pi: ExtensionAPI): void {
 					cwd,
 					dialogue,
 					options?.signal,
-					appendSystemPrompt,
+					hostPrompt,
 				);
 				ephemeralCreated = !piSessionId;
 				binding.busy = true;
@@ -2086,7 +2125,9 @@ export default function agyAcpUiExtension(pi: ExtensionAPI): void {
 			: undefined;
 		const cwd = activeCtx?.cwd || process.cwd();
 		const dialogue = dialogueMessages(context.messages);
-		const appendSystemPrompt = config.systemPromptForward ? extractAllowedSystemPrompt(context.messages) : undefined;
+		const hostPrompt = config.systemPromptForward
+			? extractAllowedSystemPromptDetailed(context.messages)
+			: { source: "none" as const };
 
 		void (async () => {
 			let binding: WarmBinding | undefined;
@@ -2136,7 +2177,7 @@ export default function agyAcpUiExtension(pi: ExtensionAPI): void {
 					cwd,
 					dialogue,
 					options?.signal,
-					appendSystemPrompt,
+					hostPrompt,
 				);
 				if (binding.lastCleanupPromise) {
 					await binding.lastCleanupPromise;
@@ -2354,7 +2395,7 @@ export default function agyAcpUiExtension(pi: ExtensionAPI): void {
 	};
 
 	pi.registerProvider(provider);
-	registerMirrorTools(pi, toolRegistry);
+	registerMirrorTools(pi, toolRegistry, (executor) => paseoMcpBridge.attachExecutor(executor));
 
 	pi.on("session_start", (_event, ctx) => {
 		activeCtx = ctx;
@@ -2411,6 +2452,7 @@ export default function agyAcpUiExtension(pi: ExtensionAPI): void {
 		}
 		await Promise.allSettled([
 			magpieReporter.flush(1_500),
+			paseoMcpBridge.close(),
 			...bindings.map(async (b) => {
 				await b.client.close();
 				if (!b.persistOnDisk) removeAgyCliConversation(b.state.sessionId);
@@ -2429,8 +2471,10 @@ export default function agyAcpUiExtension(pi: ExtensionAPI): void {
 				{ value: "quota", label: "quota", description: "Alias for usage" },
 				{ value: "credits", label: "credits", description: "Query remaining G1 AI credits" },
 				{ value: "mode", label: "mode", description: "Set ACP approval mode (yolo|accept-edits|default|plan)" },
+				{ value: "default-effort", label: "default-effort", description: "Set fallback effort when reasoning is unspecified (auto|low|medium|high|xhigh|max)" },
 				{ value: "tool-activity", label: "tool-activity", description: "Set tool display mode (native|compact|full|off)" },
 				{ value: "system-prompt", label: "system-prompt", description: "Toggle allowlisted host prompt forwarding (on|off|status)" },
+				{ value: "paseo-mcp", label: "paseo-mcp", description: "Toggle loopback MCP bridge for Paseo host tools (on|off|status)" },
 				{ value: "magpie", label: "magpie", description: "Configure local Magpie usage reporting (on|off|status|url)" },
 				{ value: "refresh", label: "refresh", description: "Refresh models from local agy acp" },
 			];
@@ -2470,6 +2514,27 @@ export default function agyAcpUiExtension(pi: ExtensionAPI): void {
 					{ value: "system-prompt status", label: "status", description: "Show host prompt forwarding status" },
 					{ value: "system-prompt on", label: "on", description: "Forward allowlisted paseo_system_prompt on session/new (default)" },
 					{ value: "system-prompt off", label: "off", description: "Do not forward host system prompt sections" },
+				];
+				const matched = opts.filter((o) => o.label.startsWith(secondPrefix));
+				return matched.length > 0 ? matched : null;
+			}
+			if (first === "default-effort") {
+				const opts = [
+					{ value: "default-effort auto", label: "auto", description: "Gemini=high, Claude=medium (matches native antigravity)" },
+					{ value: "default-effort low", label: "low", description: "Default to low when unspecified" },
+					{ value: "default-effort medium", label: "medium", description: "Default to medium when unspecified" },
+					{ value: "default-effort high", label: "high", description: "Default to high when unspecified" },
+					{ value: "default-effort xhigh", label: "xhigh", description: "Default to xhigh when supported" },
+					{ value: "default-effort max", label: "max", description: "Default to max when supported" },
+				];
+				const matched = opts.filter((o) => o.label.startsWith(secondPrefix));
+				return matched.length > 0 ? matched : null;
+			}
+			if (first === "paseo-mcp") {
+				const opts = [
+					{ value: "paseo-mcp status", label: "status", description: "Show Paseo MCP bridge status and reachable tools" },
+					{ value: "paseo-mcp on", label: "on", description: "Expose Pi's paseo host tools to agy acp via loopback MCP (default)" },
+					{ value: "paseo-mcp off", label: "off", description: "Keep mcpServers empty" },
 				];
 				const matched = opts.filter((o) => o.label.startsWith(secondPrefix));
 				return matched.length > 0 ? matched : null;
@@ -2612,6 +2677,25 @@ export default function agyAcpUiExtension(pi: ExtensionAPI): void {
 				return;
 			}
 
+			if (sub === "default-effort") {
+				const requested = parts[1]?.toLowerCase();
+				if (!requested) {
+					ctx.ui.notify(
+						`Default effort (when reasoning is unspecified): ${config.defaultEffort}\nauto = Gemini high, Claude medium (Paseo UI overrides this with its own default "medium" unless set in agentProfiles or chat).\nUsage: /agy default-effort [auto|low|medium|high|xhigh|max]`,
+						"info",
+					);
+					return;
+				}
+				if (!isDefaultEffortSetting(requested)) {
+					ctx.ui.notify("Usage: /agy default-effort [auto|low|medium|high|xhigh|max]", "warning");
+					return;
+				}
+				config = { ...config, defaultEffort: requested };
+				saveConfig(config);
+				ctx.ui.notify(`Antigravity default effort set to: ${requested}`, "info");
+				return;
+			}
+
 			if (sub === "system-prompt") {
 				const action = (parts[1] ?? "status").toLowerCase();
 				if (action === "on" || action === "off") {
@@ -2627,10 +2711,40 @@ export default function agyAcpUiExtension(pi: ExtensionAPI): void {
 					ctx.ui.notify("Usage: /agy system-prompt [status|on|off]", "warning");
 					return;
 				}
+				const lastNote =
+					lastHostPromptStatus.supported === undefined
+						? "no new ACP session opened yet in this process"
+						: `last session/new: forwarded=${lastHostPromptStatus.forwarded}, source=${lastHostPromptStatus.source}, bytes=${lastHostPromptStatus.bytes}, agyAppendSupported=${lastHostPromptStatus.supported}`;
 				ctx.ui.notify(
-					`Host systemPrompt.append forwarding: ${config.systemPromptForward ? "on" : "off"} (allowlist: paseo_system_prompt; applies to new ACP sessions only)`,
+					`Host systemPrompt.append forwarding: ${config.systemPromptForward ? "on" : "off"} (allowlist: paseo_system_prompt; includes Paseo profile systemPrompt + plugins)\n${lastNote}`,
 					"info",
 				);
+				return;
+			}
+
+			if (sub === "paseo-mcp") {
+				const action = (parts[1] ?? "status").toLowerCase();
+				if (action === "on" || action === "off") {
+					config = { ...config, paseoMcp: action === "on" };
+					saveConfig(config);
+					ctx.ui.notify(
+						`Paseo host tool loopback MCP bridge: ${action}${action === "on" && config.toolActivity !== "native" ? " (requires /agy tool-activity native)" : ""}`,
+						"info",
+					);
+					return;
+				}
+				if (action !== "status") {
+					ctx.ui.notify("Usage: /agy paseo-mcp [status|on|off]", "warning");
+					return;
+				}
+				const toolNames = paseoMcpBridge.availableToolNames();
+				const lines = [
+					`Paseo MCP bridge: ${config.paseoMcp ? "on" : "off"}`,
+					`Tool activity requirement: ${config.toolActivity === "native" ? "satisfied (native)" : `inactive (current: ${config.toolActivity}; switch to native)`}`,
+					`Loopback listener: ${paseoMcpBridge.isListening ? paseoMcpBridge.url : "not started (starts lazily on next ACP session)"}`,
+					`Reachable Paseo tools (${toolNames.length}): ${toolNames.length > 0 ? toolNames.slice(0, 12).join(", ") + (toolNames.length > 12 ? ` (+${toolNames.length - 12} more)` : "") : "none in this Pi session"}`,
+				];
+				ctx.ui.notify(lines.join("\n"), "info");
 				return;
 			}
 
@@ -2702,15 +2816,26 @@ export default function agyAcpUiExtension(pi: ExtensionAPI): void {
 			const agy = resolveAgyBinary();
 			const account = resolveCurrentAccountSnapshot();
 			const effectiveMagpie = resolveEffectiveMagpieConfig({ enabled: config.magpieUsage, baseUrl: config.magpieUrl });
+			const paseoToolCount = paseoMcpBridge.availableToolNames().length;
+			const paseoBridgeState = !config.paseoMcp
+				? "off"
+				: config.toolActivity !== "native"
+					? "inactive (needs native)"
+					: paseoToolCount === 0
+						? "idle (no paseo tools)"
+						: paseoMcpBridge.isListening
+							? `on (${paseoToolCount} tools)`
+							: `ready (${paseoToolCount} tools)`;
 			const lines = [
 				`Antigravity CLI (ACP UI) v${EXTENSION_VERSION}`,
 				`Account: ${formatAccountSummary(account)}`,
 				`Binary: ${agy ?? "not found"}`,
-				`Mode: ${config.mode} | Tool activity: ${config.toolActivity} | Host prompt: ${config.systemPromptForward ? "on" : "off"}`,
+				`Mode: ${config.mode} | Default effort: ${config.defaultEffort} | Tool activity: ${config.toolActivity}`,
+				`Host prompt: ${config.systemPromptForward ? "on" : "off"} (paseo_system_prompt${lastHostPromptStatus.forwarded ? `, ${lastHostPromptStatus.bytes}B` : ""}) | Paseo MCP: ${paseoBridgeState}`,
 				`Magpie usage: ${effectiveMagpie.enabled ? `on (${effectiveMagpie.baseUrl})` : "off"}`,
 				`Warm sessions: ${warmBindings.size}`,
 				`Models (${models.length}): ${models.map((m) => m.id).join(", ")}`,
-				"Commands: /agy [status|account|usage|quota|credits|mode|tool-activity|system-prompt|magpie|refresh]",
+				"Commands: /agy [status|account|usage|quota|credits|mode|default-effort|tool-activity|system-prompt|paseo-mcp|magpie|refresh]",
 			];
 			ctx.ui.notify(lines.join("\n"), "info");
 		},

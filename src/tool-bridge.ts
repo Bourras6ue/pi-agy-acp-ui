@@ -336,6 +336,11 @@ export function classifyMirrorTool(snapshot: ToolCallSnapshot): MirrorToolName {
 		}
 	}
 
+	// Keep ACP MCP tool calls (e.g. `MCP Tool tool_search`) out of `agy_search` even when input has `query`.
+	if (/^MCP\s+Tool\b/iu.test(snapshot.title)) {
+		return "agy_tool";
+	}
+
 	// 2. Structured rawInput priority
 	if (input) {
 		if (readStringField(input, ["ServerName"]) && readStringField(input, ["ToolName"])) {

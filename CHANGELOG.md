@@ -1,5 +1,16 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+- **Loopback Paseo host-tool MCP bridge (`src/paseo-mcp-bridge.ts`, `/agy paseo-mcp`)**: Exposes Pi's `paseo`-namespaced orchestration tools (`create_agent`, `list_profiles`, `create_workspace`, etc.) to `agy acp` via an ephemeral-token loopback HTTP MCP server (`tool_search` / `tool_call` meta-tools) executing through Pi's official `ExtensionToolContext.executeTool()` attached during `agy_tool` calls (default `on`, requires `native` tool activity).
+- **Configurable default effort (`src/effort.ts`, `/agy default-effort`)**: Aligns unspecified calls in `auto` mode with native `antigravity` defaults (`high` for Gemini, `medium` for Claude), with explicit documentation for Paseo's hardcoded `medium` default on the `pi` provider.
+- **Host prompt forwarding diagnostics (`src/system-prompt.ts`)**: Added `extractAllowedSystemPromptDetailed()` and live forwarding diagnostics in `/agy status` and `/agy system-prompt status`, confirming Paseo profile `systemPrompt` (`SOUL.md`) + plugins inside `sections.paseo_system_prompt` are preserved on `session/new`.
+- Unit tests in `test/system-prompt.test.ts` and `test/paseo-mcp-bridge.test.ts`.
+
+### Fixed
+- Prevented ACP `MCP Tool tool_search` calls whose `rawInput` contains `query` from being misclassified as `agy_search` (`src/tool-bridge.ts`).
+
 ## [0.4.0] - 2026-12-29
 
 ### Added
